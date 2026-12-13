@@ -153,18 +153,42 @@ def gpus_nvidia():
     return res
 
 
-def gpus_amd_intel():
+VENDORS = {"0x1002": "AMD", "0x8086": "Intel", "0x10de": "NVIDIA"}
+_pci_names = {}
+
+
+def pci_name(slot, fallback):
+    """Klarname der Karte über lspci, z. B. "Navi 23 [Radeon RX 6600]"."""
+    if slot not in _pci_names:
+        name = None
+        out = run(["lspci", "-vmm", "-s", slot]) if shutil.which("lspci") else None
+        info = dict(l.split(":\t", 1) for l in (out or "").splitlines() if ":\t" in l)
+        if info.get("Device"):
+            vendor = info.get("Vendor", "")
+            if "AMD" in vendor or "Advanced Micro" in vendor:
+                vendor = "AMD"
+            vendor = vendor.replace(" Corporation", "").replace(", Inc.", "").strip()
+            name = f"{vendor} {info['Device']}".strip()
+        _pci_names[slot] = name or fallback
+    return _pci_names[slot]
+
+
+def gpus_sysfs(skip_nvidia):
+    """Alle Grafikkarten aus /sys/class/drm, mit dem, was der Treiber hergibt."""
     res = []
     base = "/sys/class/drm"
     if not os.path.isdir(base):
         return res
+    seen = set()
     for card in sorted(os.listdir(base)):
         if not card.startswith("card") or "-" in card:
             continue
         dev = os.path.join(base, card, "device")
-        vendor = read_file(os.path.join(dev, "vendor"))
-        if vendor not in ("0x1002", "0x8086"):  # NVIDIA kommt über nvidia-smi
+        vendor = VENDORS.get(read_file(os.path.join(dev, "vendor")))
+        slot = os.path.basename(os.path.realpath(dev))
+        if not vendor or slot in seen or (vendor == "NVIDIA" and skip_nvidia):
             continue
+        seen.add(slot)
         busy = num(read_file(os.path.join(dev, "gpu_busy_percent")))
         used = num(read_file(os.path.join(dev, "mem_info_vram_used")))
         total = num(read_file(os.path.join(dev, "mem_info_vram_total")))
@@ -179,14 +203,20 @@ def gpus_amd_intel():
                 power = round(pw / 1e6, 1) if pw is not None else power
                 rpm = num(read_file(os.path.join(hp, "fan1_input")))
                 fan = rpm if rpm is not None else fan
-        if busy is None and used is None:
-            continue  # z. B. Intel-iGPU ohne Werte: nichts Sinnvolles zu zeigen
+        hint = None
+        if vendor == "NVIDIA":
+            hint = ("Auslastung und VRAM fehlen: Der NVIDIA-Treiber mit nvidia-smi ist nicht installiert. "
+                    "Fedora: sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda (RPM Fusion), dann neu starten.")
+        elif vendor == "Intel" and busy is None:
+            hint = "Intel-Grafik meldet keine Auslastung an das System."
         res.append({
-            "name": ("AMD" if vendor == "0x1002" else "Intel") + f" GPU ({card})",
-            "vendor": "AMD" if vendor == "0x1002" else "Intel",
+            "name": pci_name(slot, f"{vendor} GPU ({card})"), "vendor": vendor,
             "util": busy, "mem_used": used, "mem_total": total,
             "temp": temp, "power": power, "power_limit": None, "fan": None, "fan_rpm": fan,
+            "hint": hint,
         })
+    # Karten mit Messwerten zuerst (dedizierte Karte vor der Prozessorgrafik)
+    res.sort(key=lambda g: (g["util"] is None and g["temp"] is None, g["vendor"] == "Intel"))
     return res
 
 
@@ -291,7 +321,8 @@ class Collector:
             rates["disk_write"] = (io.write_bytes - self.last_io.write_bytes) / dt
         self.last_net, self.last_io = net, io
 
-        gpus = gpus_nvidia() + gpus_amd_intel()
+        nv = gpus_nvidia()
+        gpus = nv + gpus_sysfs(skip_nvidia=bool(nv))
 
         cpu_w = self.rapl.watts()
         gpu_w = sum(g["power"] for g in gpus if g.get("power") is not None) if gpus else None

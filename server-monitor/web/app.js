@@ -115,7 +115,7 @@ function render(s) {
   tiles += tile('Heute', fmt(kwh, 2), ' kWh', p.price ? `≈ ${fmt(kwh * p.price, 2)} € seit 0 Uhr` : 'seit 0 Uhr');
   tiles += tile('CPU', fmt(c.percent, 0), ' %', [c.temp != null ? `${fmt(c.temp, 0)} °C` : '', c.freq ? `${fmt(c.freq / 1000, 2)} GHz` : ''].filter(Boolean).join(' · '));
   tiles += tile('RAM', fmt(m.percent, 0), ' %', `${bytes(m.used)} von ${bytes(m.total)}`);
-  if (g) tiles += tile('Grafikkarte', fmt(g.util, 0), ' %', g.mem_total ? `VRAM ${bytes(g.mem_used)} / ${bytes(g.mem_total)}` : esc(g.name));
+  if (g) tiles += tile('Grafikkarte', fmt(g.util, 0), ' %', [g.temp != null ? `${fmt(g.temp, 0)} °C` : '', g.mem_total ? `VRAM ${bytes(g.mem_used)} / ${bytes(g.mem_total)}` : esc(g.name)].filter(Boolean).join(' · '));
   tiles += tile('Laufzeit', esc(duration(s.host.uptime)), '', `seit ${dateTime(s.host.boot)}`);
   $('tiles').innerHTML = tiles;
 
@@ -135,7 +135,7 @@ function render(s) {
         <div><span>Temperatur</span><b>${x.temp != null ? `${fmt(x.temp, 0)} °C` : '–'}</b></div>
         <div><span>Strom</span><b>${x.power != null ? `${fmt(x.power, 0)} W` : '–'}${x.power_limit ? ` / ${fmt(x.power_limit, 0)} W` : ''}</b></div>
         <div><span>Lüfter</span><b>${x.fan != null ? `${fmt(x.fan, 0)} %` : x.fan_rpm != null ? `${fmt(x.fan_rpm, 0)} U/min` : '–'}</b></div>
-      </div></section>`;
+      </div>${x.hint ? `<p class="hint">ⓘ ${esc(x.hint)}</p>` : ''}</section>`;
   }).join('')}</div>` : '';
 
   // Speicher
