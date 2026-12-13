@@ -8,6 +8,7 @@ Start:  python3 monitor.py [pfad/zur/config.json]
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import sqlite3
@@ -179,6 +180,25 @@ def pci_name(slot, fallback):
     return _pci_names[slot]
 
 
+_RT = re.compile(r"gpu ([\d.]+)%.*?vram ([\d.]+)% ([\d.]+)mb")
+
+
+def radeontop(slot):
+    """Auslastung und VRAM für ältere AMD-Karten (Treiber "radeon", z. B. HD 5000/6000/7000),
+    die das nicht selbst melden. Braucht das Paket radeontop und root."""
+    if not shutil.which("radeontop"):
+        return None
+    bus = slot.split(":")[1] if slot.count(":") >= 2 else None
+    cmd = ["radeontop", "-d", "-", "-l", "1"] + (["-b", bus] if bus else [])
+    m = _RT.search(run(cmd, timeout=5) or "")
+    if not m:
+        return None
+    util, vram_pct, vram_mb = (float(x) for x in m.groups())
+    used = vram_mb * 1024 * 1024
+    total = used / (vram_pct / 100) if vram_pct > 0 else None
+    return util, used, total
+
+
 def gpus_sysfs(skip_nvidia):
     """Alle Grafikkarten aus /sys/class/drm, mit dem, was der Treiber hergibt."""
     res = []
@@ -210,6 +230,13 @@ def gpus_sysfs(skip_nvidia):
                 rpm = num(read_file(os.path.join(hp, "fan1_input")))
                 fan = rpm if rpm is not None else fan
         hint = None
+        if vendor == "AMD" and busy is None:
+            rt = radeontop(slot)
+            if rt:
+                busy, used, total = rt
+            else:
+                hint = ("Auslastung und VRAM fehlen: Diese ältere AMD-Karte meldet sie nicht selbst. "
+                        "Fedora: sudo dnf install radeontop – danach zeigt die App beides an.")
         if vendor == "NVIDIA":
             hint = ("Auslastung und VRAM fehlen: Der NVIDIA-Treiber mit nvidia-smi ist nicht installiert. "
                     "Fedora: sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda (RPM Fusion), dann neu starten.")
