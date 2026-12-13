@@ -984,6 +984,17 @@ def gh_json(url):
         return json.load(r)
 
 
+def release_notes(message):
+    """Änderungsliste aus der Beschreibung auf GitHub: Zeilen mit "- " als Stichpunkte,
+    sonst die Überschrift (ohne das Präfix "Server-Monitor:")."""
+    lines = message.splitlines()
+    bullets = [l.strip()[2:].strip() for l in lines[1:] if l.strip().startswith(("- ", "* "))]
+    if bullets:
+        return bullets
+    subject = lines[0].split(":", 1)[1].strip() if lines[0].startswith("Server-Monitor:") else lines[0]
+    return [subject[:1].upper() + subject[1:]]
+
+
 def version_label(major, n):
     """n-te Änderung im Monat: 0 -> "1.0", 1 -> "1.01", 9 -> "1.09", 10 -> "1.1", 11 -> "1.11"."""
     if n == 0:
@@ -1038,6 +1049,7 @@ class Updater:
         if not commits:
             raise RuntimeError("Keine Version auf GitHub gefunden")
         data = [{"sha": x["sha"], "message": x["commit"]["message"].split("\n")[0],
+                 "notes": release_notes(x["commit"]["message"]),
                  "date": x["commit"]["committer"]["date"]} for x in commits]
         assign_versions(data)
         self.cache = (time.time(), data)
@@ -1054,7 +1066,16 @@ class Updater:
             return {"current": cur, "error": f"GitHub nicht erreichbar: {e}"}
         lat = hist[0]
         installed = next((h for h in hist if h["sha"] == cur), None)
-        return {"current": cur, "installed": installed, "latest": lat, "available": cur != lat["sha"]}
+        # alle Versionen, die neuer sind als die installierte (für "Neu im Update")
+        newer = []
+        for h in hist:
+            if h["sha"] == cur:
+                break
+            newer.append(h)
+        if installed is None:
+            newer = newer[:1]
+        return {"current": cur, "installed": installed, "latest": lat, "newer": newer[:15],
+                "available": cur != lat["sha"]}
 
     def install(self):
         if not self.lock.acquire(blocking=False):

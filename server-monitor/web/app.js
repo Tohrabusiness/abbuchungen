@@ -108,7 +108,6 @@ function tile(label, value, unit, foot, pct) {
 
 function render(s) {
   const p = s.power, m = s.memory, c = s.cpu, g = s.gpus[0];
-  $('host').textContent = s.host.name;
   $('hostinfo').textContent = `${s.host.distro || s.host.os} · läuft seit ${duration(s.host.uptime)} (Start ${dateTime(s.host.boot)})`;
 
   const kwh = p.today_wh / 1000;
@@ -564,6 +563,8 @@ function renderEnergy(list) {
 
 const dateLong = (iso) => new Date(iso).toLocaleString('de-DE', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 
+const notesList = (notes) => `<ul class="notes">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>`;
+
 async function checkUpdate(force) {
   const info = $('update-info'), ver = $('app-version');
   const done = sessionStorage.getItem('update-msg');  // Meldung nach dem Neustart einmal anzeigen
@@ -579,14 +580,16 @@ async function checkUpdate(force) {
     const inst = u.installed;
     ver.textContent = inst ? inst.version : 'unbekannt';
     $('app-version-date').textContent = inst ? `vom ${dateLong(inst.date)}` : 'vor dem Versionszähler installiert';
-    const lines = [];
-    if (done) lines.push(done);
-    if (u.available) {
-      lines.push(`Neu: Version ${u.latest.version} – „${u.latest.message}“ vom ${dateLong(u.latest.date)}.`);
-    } else if (!done) {
-      lines.push(`Das ist die neueste Version: „${u.latest.message}“.`);
+    let html = done ? `<p class="done">${esc(done)}</p>` : '';
+    if (u.available && u.newer.length) {
+      html += `<h3 class="notes-h">Neu im Update auf ${esc(u.latest.version)}</h3>` +
+        u.newer.map((h) => `<div class="notes-v">Version ${esc(h.version)}</div>${notesList(h.notes)}`).join('');
     }
-    info.textContent = lines.join(' ');
+    if (inst) {
+      html += `<h3 class="notes-h">Neu in Version ${esc(inst.version)}</h3>${notesList(inst.notes)}`;
+    }
+    if (!u.available) html += '<p class="hint">Das ist die neueste Version.</p>';
+    info.innerHTML = html;
     $('update-badge').hidden = !u.available;
     $('update-badge').textContent = `Update ${u.latest.version}`;
   } catch (e) {
