@@ -37,7 +37,10 @@ DEFAULTS = {
     "db": os.path.join(BASE, "monitor.db"),
     "price_per_kwh": 0.0,     # z. B. 0.32 -> Kosten in Euro werden angezeigt
     "smart_plug": None,       # {"type": "shelly"|"shelly1"|"tasmota", "url": "http://192.168.1.50"}
-    "idle_watts": 0,          # ohne Steckdose: Grundlast (Board, Platten, Netzteil) zur Schätzung addieren
+    # Schätzung ohne Messsteckdose (Linux misst von selbst nur den Prozessor):
+    "idle_watts": None,       # Mainboard, RAM, SSD/HDD, Lüfter in Watt; None = automatisch (Desktop 30, Laptop 8)
+    "gpu_watts": None,        # Grafikkarte ohne eigene Strommessung: {"idle": 27, "max": 151}; None = 20 / 150
+    "psu_efficiency": 0.85,   # Wirkungsgrad des Netzteils (Verluste kommen obendrauf)
     "services": [],           # systemd-Dienste, z. B. ["ssh", "docker", "nginx"]
     "docker": True,           # Docker-Container anzeigen, falls Docker installiert ist
     # Woher der Update-Knopf neue Versionen holt (öffentliches GitHub-Repo)
@@ -258,15 +261,39 @@ def gpus_sysfs(skip_nvidia):
 
 # ---------------------------------------------------------------- Dienste
 
-def fans():
+GPU_CHIPS = ("radeon", "amdgpu", "nouveau", "i915", "xe")
+BOARD_CHIPS = ("it87", "it86", "it88", "nct6", "nct7", "f71", "w83", "asus", "gigabyte", "dell", "thinkpad", "applesmc")
+
+
+def fans(base="/sys/class/hwmon"):
+    """Alle Lüfter aus /sys/class/hwmon: Drehzahl (U/min) und, falls vorhanden, Steuerstufe (PWM in %)."""
     res = []
-    try:
-        for chip, entries in (psutil.sensors_fans() or {}).items():
-            for i, e in enumerate(entries):
-                res.append({"name": f"{chip} {e.label or i + 1}".strip(), "rpm": e.current})
-    except (AttributeError, OSError):
-        pass
+    if not os.path.isdir(base):
+        return res
+    for hw in sorted(os.listdir(base), key=lambda x: int(re.sub(r"\D", "", x) or 0)):
+        p = os.path.join(base, hw)
+        chip = read_file(os.path.join(p, "name")) or hw
+        try:
+            files = set(os.listdir(p))
+        except OSError:
+            continue
+        nums = sorted({int(m.group(1)) for f in files for m in [re.match(r"(?:fan|pwm)(\d+)(?:_input)?$", f)] if m})
+        group = ("Grafikkarte" if chip.startswith(GPU_CHIPS)
+                 else "Mainboard" if chip.startswith(BOARD_CHIPS) else chip)
+        for n in nums:
+            rpm = num(read_file(os.path.join(p, f"fan{n}_input"))) if f"fan{n}_input" in files else None
+            pwm = num(read_file(os.path.join(p, f"pwm{n}"))) if f"pwm{n}" in files else None
+            if rpm is None and pwm is None:
+                continue
+            label = read_file(os.path.join(p, f"fan{n}_label")) if f"fan{n}_label" in files else None
+            res.append({"group": group, "chip": chip, "name": label or f"Lüfter {n}",
+                        "rpm": rpm, "pct": round(pwm / 255 * 100) if pwm is not None else None})
     return res
+
+
+def has_battery():
+    return any(n.startswith("BAT") for n in os.listdir("/sys/class/power_supply")) \
+        if os.path.isdir("/sys/class/power_supply") else False
 
 
 def services_status(names, docker):
@@ -388,14 +415,31 @@ class Collector:
         gpu_ws = [g["power"] for g in gpus if g.get("power") is not None]
         gpu_w = round(sum(gpu_ws), 1) if gpu_ws else None
         plug_w = smart_plug_watts(cfg.get("smart_plug"))
+
+        # Zusammensetzung des Verbrauchs: gemessen, wo möglich, sonst geschätzt
+        parts = []
+        if cpu_w is not None:
+            parts.append({"name": "Prozessor", "watts": cpu_w, "measured": True})
+        for g in gpus:
+            if g.get("power") is not None:
+                parts.append({"name": "Grafikkarte", "watts": g["power"], "measured": True})
+            elif g["vendor"] != "Intel":  # Prozessorgrafik steckt schon im CPU-Wert
+                gw = cfg.get("gpu_watts") or {"idle": 20, "max": 150}
+                w = gw["idle"] + (gw["max"] - gw["idle"]) * (g.get("util") or 0) / 100
+                parts.append({"name": "Grafikkarte", "watts": round(w, 1), "measured": False})
+        base_w = cfg.get("idle_watts")
+        if not base_w:  # nicht gesetzt (oder 0 aus älteren Configs): automatisch
+            base_w = 8 if has_battery() else 30
+        parts.append({"name": "Mainboard, RAM, SSD, Lüfter", "watts": base_w, "measured": False})
+        dc = sum(x["watts"] for x in parts)
+        eff = min(max(cfg.get("psu_efficiency") or 0.85, 0.5), 1)
+        parts.append({"name": "Verluste im Netzteil", "watts": round(dc / eff - dc, 1), "measured": False})
+
         if plug_w is not None:
-            total_w, source = plug_w, "Steckdose (gesamt)"
-        elif cpu_w is not None or gpu_w is not None:
-            total_w = round((cpu_w or 0) + (gpu_w or 0) + (cfg.get("idle_watts") or 0), 1)
-            parts = [p for p, v in (("CPU", cpu_w), ("GPU", gpu_w)) if v is not None]
-            source = "Schätzung: " + " + ".join(parts) + (" + Grundlast" if cfg.get("idle_watts") else "")
+            total_w, source, estimated = plug_w, "gemessen an der Steckdose", False
         else:
-            total_w, source = None, "keine Messquelle"
+            total_w = round(sum(x["watts"] for x in parts), 1)
+            source, estimated = ("geschätzt, nur Prozessor gemessen" if cpu_w is not None else "geschätzt"), True
 
         if total_w is not None and 0 < dt < cfg["interval"] * 4:
             self.add_energy(total_w, dt)
@@ -435,9 +479,11 @@ class Collector:
             "io": rates,
             "gpus": gpus,
             "power": {"watts": total_w, "cpu": cpu_w, "gpu": gpu_w, "plug": plug_w, "source": source,
+                      "estimated": estimated, "parts": parts,
                       "today_wh": self.energy_today(), "price": cfg.get("price_per_kwh") or 0},
             "temps": temps,
-            "fans": fans(),
+            "fans": fans() + [{"group": "Grafikkarte", "chip": "nvidia", "name": g["name"], "rpm": None, "pct": g["fan"]}
+                              for g in gpus if g["vendor"] == "NVIDIA" and g.get("fan") is not None],
             "services": self.services,
         }
         with self.lock:

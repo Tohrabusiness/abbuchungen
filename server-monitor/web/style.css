@@ -171,3 +171,8 @@ svg .marker { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
   .tile .value { font-size: 26px; }
   .card { padding: 16px; }
 }
+
+.sub-h { font-size: 15px; font-weight: 600; margin: 18px 0 6px; }
+.tag.measured { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, transparent); }
+.row.off .name, .row.off .val { opacity: .55; }
+.row.wrap .name { white-space: normal; }

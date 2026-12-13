@@ -4,7 +4,9 @@
   "interval": 5,
   "keep_days": 14,
   "price_per_kwh": 0.32,
-  "idle_watts": 0,
+  "idle_watts": null,
+  "gpu_watts": null,
+  "psu_efficiency": 0.85,
   "smart_plug": null,
   "services": ["ssh", "docker"],
   "docker": true

@@ -11,6 +11,7 @@ let hours = Number(localStorage.getItem('range') || 24);
 let lastOk = null;      // Zeitpunkt der letzten erfolgreichen Antwort
 let last = null;        // letzter Status
 let history = null;
+const fanMax = {};    // höchste gesehene Drehzahl je Lüfter, für die Balken
 
 /* ------------------------------------------------------------ Formatierung */
 
@@ -111,7 +112,7 @@ function render(s) {
 
   const kwh = p.today_wh / 1000;
   let tiles = '';
-  tiles += tile('Strom jetzt', fmt(p.watts, 0), ' W', esc(p.source));
+  tiles += tile('Strom jetzt', (p.estimated ? '≈ ' : '') + fmt(p.watts, 0), ' W', esc(p.source));
   tiles += tile('Heute', fmt(kwh, 2), ' kWh', p.price ? `≈ ${fmt(kwh * p.price, 2)} € seit 0 Uhr` : 'seit 0 Uhr');
   tiles += tile('CPU', fmt(c.percent, 0), ' %', [c.temp != null ? `${fmt(c.temp, 0)} °C` : '', c.freq ? `${fmt(c.freq / 1000, 2)} GHz` : ''].filter(Boolean).join(' · '));
   tiles += tile('RAM', fmt(m.percent, 0), ' %', `${bytes(m.used)} von ${bytes(m.total)}`);
@@ -119,9 +120,28 @@ function render(s) {
   tiles += tile('Laufzeit', esc(duration(s.host.uptime)), '', `seit ${dateTime(s.host.boot)}`);
   $('tiles').innerHTML = tiles;
 
-  $('power-source').textContent = `Messquelle: ${p.source}` +
-    (p.cpu != null ? ` · CPU ${fmt(p.cpu, 0)} W` : '') + (p.gpu != null ? ` · GPU ${fmt(p.gpu, 0)} W` : s.gpus.length ? ' · GPU-Strom wird von der Karte nicht gemeldet' : '') +
-    (p.plug == null ? ' · Für den echten Gesamtverbrauch eine Shelly- oder Tasmota-Steckdose eintragen.' : '');
+  $('power-parts').innerHTML = p.estimated
+    ? (p.parts || []).map((x) => `<div class="row wrap"><span class="name">${esc(x.name)}
+        <span class="tag${x.measured ? ' measured' : ''}">${x.measured ? 'gemessen' : 'geschätzt'}</span></span>
+        <span class="val">${fmt(x.watts, 0)} W</span></div>`).join('') +
+      `<div class="row"><span class="name"><b>Gesamt aus der Steckdose</b></span><span class="val"><b>≈ ${fmt(p.watts, 0)} W</b></span></div>`
+    : `<div class="row"><span class="name">Ganzer PC <span class="tag measured">gemessen</span></span><span class="val">${fmt(p.watts, 0)} W</span></div>`;
+  $('power-source').textContent = p.estimated
+    ? 'Linux kann von selbst nur den Prozessor messen, der Rest ist geschätzt. Genau wird es mit einer Messsteckdose (Shelly oder Tasmota), die sich in der config.json eintragen lässt.'
+    : '';
+
+  // Lüfter
+  const fans = s.fans || [];
+  const boardFans = fans.some((f) => f.group === 'Mainboard');
+  $('fans').innerHTML = fans.map((f) => {
+    const spinning = f.rpm == null ? (f.pct ?? 0) > 0 : f.rpm > 0;
+    fanMax[f.chip + f.name] = Math.max(fanMax[f.chip + f.name] || 0, f.rpm || 0, 1500);
+    const bar = f.pct != null ? f.pct : ((f.rpm || 0) / fanMax[f.chip + f.name]) * 100;
+    const val = [f.rpm != null ? `${fmt(f.rpm, 0)} U/min` : '', f.pct != null ? `${fmt(f.pct, 0)} %` : ''].filter(Boolean).join(' · ');
+    return `<div class="row${spinning ? '' : ' off'}"><span class="name">${esc(f.name)} <span class="tag">${esc(f.group)}</span></span>
+      <span class="val">${spinning ? val : 'steht'}</span>
+      <div class="meter"><i style="width:${Math.min(bar, 100)}%"></i></div></div>`;
+  }).join('') + (boardFans ? '' : `<p class="hint">${fans.length ? 'Die Lüfter am Mainboard (CPU- und Gehäuselüfter) fehlen noch' : 'Noch keine Lüfter gefunden'}: Linux braucht dafür den passenden Treiber für den Sensor-Chip des Mainboards. Einrichten mit: <code>sudo dnf install lm_sensors</code> und <code>sudo sensors-detect --auto</code></p>`);
 
   // Grafikkarten
   $('gpus').innerHTML = s.gpus.length ? `<div class="gpu-grid">${s.gpus.map((x) => {
@@ -158,7 +178,6 @@ function render(s) {
       <div><span>Netz ↑ / ↓</span><b>${rate(s.io.net_up)} / ${rate(s.io.net_down)}</b></div>
       <div><span>System</span><b>${esc(s.host.os)}</b></div>
       ${temps}
-      ${(s.fans || []).map((f) => `<div><span>Lüfter ${esc(f.name)}</span><b>${fmt(f.rpm, 0)} U/min</b></div>`).join('')}
     </div>
     <div class="cores" title="Auslastung je CPU-Thread">${c.cores.map((v, i) =>
       `<div class="core" title="Thread ${i}: ${fmt(v, 0)} %"><i style="height:${v}%"></i><span>${fmt(v, 0)}</span></div>`).join('')}</div>`;
