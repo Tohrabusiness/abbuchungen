@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Server-Monitor</title>
-  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -15,94 +15,122 @@
 </head>
 <body>
   <header class="top">
-    <div>
-      <h1 id="host">Server</h1>
-      <p class="sub" id="hostinfo">verbinde …</p>
-    </div>
+    <span class="brand" id="host">Server</span>
     <div class="top-right">
-    <button class="pill badge" id="update-badge" hidden>⬆︎ Update</button>
-    <div class="pill" id="status" data-state="wait"><span class="dot"></span><span id="status-text">Verbinde</span></div>
+      <button class="pill badge" id="update-badge" hidden>Update</button>
+      <div class="pill" id="status" data-state="wait"><span class="dot"></span><span id="status-text">Verbinde</span></div>
     </div>
   </header>
 
   <div class="banner" id="offline" hidden>
-    <strong>⚠︎ Server nicht erreichbar</strong>
+    <strong>Server nicht erreichbar</strong>
     <span id="offline-text"></span>
   </div>
 
   <main>
-    <section class="tiles" id="tiles"></section>
+    <!-- ================================================= Übersicht -->
+    <section class="view" data-view="overview">
+      <h1 class="title">Übersicht</h1>
+      <p class="lead" id="hostinfo">verbinde …</p>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>Verlauf</h2>
-        <div class="seg" id="range" role="tablist">
-          <button data-h="1">1 Std</button>
-          <button data-h="6">6 Std</button>
-          <button data-h="24" class="on">24 Std</button>
-          <button data-h="168">7 Tage</button>
-        </div>
+      <div class="tiles" id="tiles"></div>
+
+      <div class="sec-row" id="services-card"><h2 class="sec">Dienste</h2></div>
+      <div class="card list" id="services"></div>
+
+      <div class="sec-row" id="update-card">
+        <h2 class="sec">App</h2>
+        <button class="link" id="update-go">Aktualisieren</button>
       </div>
-      <div class="charts" id="charts"></div>
-      <p class="hint">Lücken in den Linien = Server oder Monitor war aus.</p>
+      <div class="card">
+        <p class="body" id="update-info">Prüfe …</p>
+        <p class="hint">„Aktualisieren“ holt die neueste Version, startet den Monitor neu und erkennt dabei alles frisch, z. B. neu installierte Programme oder Hardware.</p>
+      </div>
     </section>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>Stromverbrauch pro Tag <span class="muted" style="font-size:13px;font-weight:500">in kWh</span></h2>
-        <span class="muted" id="energy-sum"></span>
+    <!-- ================================================= Verlauf -->
+    <section class="view" data-view="history" hidden>
+      <h1 class="title">Verlauf</h1>
+      <div class="seg wide" id="range" role="tablist">
+        <button data-h="1">1 Std</button>
+        <button data-h="6">6 Std</button>
+        <button data-h="24" class="on">24 Std</button>
+        <button data-h="168">7 Tage</button>
       </div>
-      <div id="energy"></div>
-      <h3 class="sub-h">Woraus sich „Strom jetzt“ zusammensetzt</h3>
-      <div id="power-parts"></div>
+      <div class="charts" id="charts"></div>
+      <p class="hint center">Lücken in den Linien: Server oder Monitor war aus.</p>
+    </section>
+
+    <!-- ================================================= Strom -->
+    <section class="view" data-view="power" hidden>
+      <h1 class="title">Strom</h1>
+      <div class="hero">
+        <div><div class="hero-label">Jetzt</div><div class="hero-value" id="power-now">–</div></div>
+        <div><div class="hero-label">Heute</div><div class="hero-value" id="power-today">–</div><div class="hero-sub" id="power-cost"></div></div>
+      </div>
+
+      <div class="sec-row"><h2 class="sec">Pro Tag <span class="unit">kWh</span></h2><span class="sec-note" id="energy-sum"></span></div>
+      <div class="card"><div id="energy"></div></div>
+
+      <div class="sec-row"><h2 class="sec">Woraus sich „Jetzt“ zusammensetzt</h2></div>
+      <div class="card list" id="power-parts"></div>
       <p class="hint" id="power-source"></p>
     </section>
 
-    <section id="gpus"></section>
+    <!-- ================================================= Hardware -->
+    <section class="view" data-view="hardware" hidden>
+      <h1 class="title">Hardware</h1>
 
-    <section class="card">
-      <h2>Lüfter <span class="muted" style="font-size:13px;font-weight:500">live</span></h2>
-      <div id="fans"></div>
-    </section>
+      <div id="gpus"></div>
 
-    <section class="card">
-      <h2>Lüftersteuerung</h2>
-      <div id="fanctl"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <h2>Sensoren <span class="muted" style="font-size:13px;font-weight:500">alle Bauteile</span></h2>
-        <button class="btn" id="minmax-reset">Min/Max zurücksetzen</button>
+      <div class="sec-row">
+        <h2 class="sec">Sensoren</h2>
+        <button class="link" id="minmax-reset">Min/Max zurücksetzen</button>
       </div>
-      <div id="sensors"></div>
+      <div class="card" id="sensors"></div>
       <p class="hint" id="minmax-since"></p>
+
+      <div class="sec-row"><h2 class="sec">Speicher</h2></div>
+      <div class="card list" id="disks"></div>
+
+      <div class="sec-row"><h2 class="sec">System</h2></div>
+      <div class="card" id="system"></div>
     </section>
 
-    <section class="card">
-      <h2>Speicher</h2>
-      <div id="disks"></div>
-    </section>
+    <!-- ================================================= Lüfter -->
+    <section class="view" data-view="fans" hidden>
+      <h1 class="title">Lüfter</h1>
 
-    <section class="card">
-      <h2>System</h2>
-      <div id="system"></div>
-    </section>
+      <div class="sec-row"><h2 class="sec">Drehzahl <span class="unit">live</span></h2></div>
+      <div class="card list" id="fans"></div>
 
-    <section class="card" id="services-card">
-      <h2>Dienste</h2>
-      <div id="services"></div>
-    </section>
-
-    <section class="card" id="update-card">
-      <div class="card-head">
-        <h2>App-Version</h2>
-        <button class="btn primary" id="update-go">Aktualisieren</button>
-      </div>
-      <p class="muted" id="update-info">Prüfe …</p>
-      <p class="hint">„Aktualisieren“ holt die neueste Version, startet den Monitor neu und erkennt dabei alles frisch (z. B. neu installierte Programme oder Hardware).</p>
+      <div class="sec-row"><h2 class="sec">Steuerung</h2></div>
+      <div class="card" id="fanctl"></div>
     </section>
   </main>
+
+  <nav class="tabs" aria-label="Ansicht wählen">
+    <button type="button" data-view="overview">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>
+      <span>Übersicht</span>
+    </button>
+    <button type="button" data-view="history">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 4v16.5H20.5"/><path d="M7 15l4-4.5 3 3 5.5-6.5"/></svg>
+      <span>Verlauf</span>
+    </button>
+    <button type="button" data-view="power">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 2.8 5.6 13.4h6l-1 7.8 7.6-10.6h-6l1-7.8z"/></svg>
+      <span>Strom</span>
+    </button>
+    <button type="button" data-view="hardware">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/></svg>
+      <span>Hardware</span>
+    </button>
+    <button type="button" data-view="fans">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 10.3c0-4.6 1.6-7.2 4.2-6.1 2.4 1 1 4.2-4.2 6.1M13.7 12c4.6 0 7.2 1.6 6.1 4.2-1 2.4-4.2 1-6.1-4.2M12 13.7c0 4.6-1.6 7.2-4.2 6.1-2.4-1-1-4.2 4.2-6.1M10.3 12C5.7 12 3.1 10.4 4.2 7.8c1-2.4 4.2-1 6.1 4.2"/><circle cx="12" cy="12" r="1.5"/></svg>
+      <span>Lüfter</span>
+    </button>
+  </nav>
 
   <div class="tip" id="tip" hidden></div>
   <script src="app.js"></script>

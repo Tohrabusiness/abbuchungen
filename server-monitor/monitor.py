@@ -566,6 +566,8 @@ BOARD_CHIPS = ("it87", "it86", "it88", "nct6", "nct7", "f71", "w83", "asus", "gi
 
 def fan_label(p, chip, n, group, names, gigabyte):
     label = read_file(os.path.join(p, f"fan{n}_label"))
+    if not label and group == "Grafikkarte":
+        return "Grafikkarten-Lüfter" if n == 1 else f"Grafikkarten-Lüfter {n}"
     if group == "Mainboard":
         label = names.get(f"{chip}/fan{n}") or names.get(f"fan{n}") or label
         if not label and gigabyte and chip.startswith("it8"):

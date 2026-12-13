@@ -99,9 +99,10 @@ function setOnline(ok, text) {
 
 /* ------------------------------------------------------------ Anzeige */
 
-function tile(label, value, unit, foot) {
+function tile(label, value, unit, foot, pct) {
   return `<div class="tile"><div class="label">${esc(label)}</div>
     <div class="value">${value}<small>${esc(unit)}</small></div>
+    ${pct != null ? `<div class="meter ${level(pct)}"><i style="width:${Math.min(pct, 100)}%"></i></div>` : ''}
     <div class="foot">${foot || '&nbsp;'}</div></div>`;
 }
 
@@ -114,17 +115,22 @@ function render(s) {
   let tiles = '';
   tiles += tile('Strom jetzt', (p.estimated ? '≈ ' : '') + fmt(p.watts, 0), ' W', esc(p.source));
   tiles += tile('Heute', fmt(kwh, 2), ' kWh', p.price ? `≈ ${fmt(kwh * p.price, 2)} € seit 0 Uhr` : 'seit 0 Uhr');
-  tiles += tile('CPU', fmt(c.percent, 0), ' %', [c.temp != null ? `${fmt(c.temp, 0)} °C` : '', c.freq ? `${fmt(c.freq / 1000, 2)} GHz` : ''].filter(Boolean).join(' · '));
-  tiles += tile('RAM', fmt(m.percent, 0), ' %', `${bytes(m.used)} von ${bytes(m.total)}`);
-  if (g) tiles += tile('Grafikkarte', fmt(g.util, 0), ' %', [g.temp != null ? `${fmt(g.temp, 0)} °C` : '', g.mem_total ? `VRAM ${bytes(g.mem_used)} / ${bytes(g.mem_total)}` : esc(g.name)].filter(Boolean).join(' · '));
+  tiles += tile('CPU', fmt(c.percent, 0), ' %', [c.temp != null ? `${fmt(c.temp, 0)} °C` : '', c.freq ? `${fmt(c.freq / 1000, 2)} GHz` : ''].filter(Boolean).join(' · '), c.percent);
+  tiles += tile('RAM', fmt(m.percent, 0), ' %', `${bytes(m.used)} von ${bytes(m.total)}`, m.percent);
+  if (g) tiles += tile('Grafikkarte', fmt(g.util, 0), ' %', [g.temp != null ? `${fmt(g.temp, 0)} °C` : '', g.mem_total ? `VRAM ${bytes(g.mem_used)} / ${bytes(g.mem_total)}` : esc(g.name)].filter(Boolean).join(' · '), g.util ?? 0);
   tiles += tile('Laufzeit', esc(duration(s.host.uptime)), '', `seit ${dateTime(s.host.boot)}`);
   $('tiles').innerHTML = tiles;
+
+  // Strom-Seite: große Zahlen
+  $('power-now').innerHTML = `${p.estimated ? '≈ ' : ''}${fmt(p.watts, 0)}<small>W</small>`;
+  $('power-today').innerHTML = `${fmt(kwh, 2)}<small>kWh</small>`;
+  $('power-cost').textContent = p.price ? `≈ ${fmt(kwh * p.price, 2)} € seit 0 Uhr` : 'seit 0 Uhr';
 
   $('power-parts').innerHTML = p.estimated
     ? (p.parts || []).map((x) => `<div class="row wrap"><span class="name">${esc(x.name)}
         <span class="tag${x.measured ? ' measured' : ''}">${x.measured ? 'gemessen' : 'geschätzt'}</span></span>
         <span class="val">${fmt(x.watts, 0)} W</span></div>`).join('') +
-      `<div class="row"><span class="name"><b>Gesamt aus der Steckdose</b></span><span class="val"><b>≈ ${fmt(p.watts, 0)} W</b></span></div>`
+      `<div class="row total"><span class="name">Gesamt aus der Steckdose</span><span class="val">≈ ${fmt(p.watts, 0)} W</span></div>`
     : `<div class="row"><span class="name">Ganzer PC <span class="tag measured">gemessen</span></span><span class="val">${fmt(p.watts, 0)} W</span></div>`;
   $('power-source').textContent = p.estimated
     ? 'Linux kann von selbst nur den Prozessor messen, der Rest ist geschätzt. Genau wird es mit einer Messsteckdose (Shelly oder Tasmota), die sich in der config.json eintragen lässt.'
@@ -144,20 +150,22 @@ function render(s) {
   }).join('') + (boardFans ? '' : `<p class="hint">${fans.length ? 'Die Lüfter am Mainboard (CPU- und Gehäuselüfter) fehlen noch' : 'Noch keine Lüfter gefunden'}: Linux braucht dafür den passenden Treiber für den Sensor-Chip des Mainboards. Einrichten mit: <code>sudo dnf install lm_sensors</code> und <code>sudo sensors-detect --auto</code></p>`);
 
   // Grafikkarten
-  $('gpus').innerHTML = s.gpus.length ? `<div class="gpu-grid">${s.gpus.map((x) => {
+  $('gpus').innerHTML = s.gpus.map((x) => {
     const vp = x.mem_total ? (100 * x.mem_used) / x.mem_total : null;
-    return `<section class="card"><h2>${esc(x.name)}</h2>
-      <div class="row"><span class="name">Auslastung</span><span class="val">${fmt(x.util, 0)} %</span>
-        <div class="meter ${level(x.util)}"><i style="width:${x.util || 0}%"></i></div></div>
-      ${vp != null ? `<div class="row"><span class="name">Grafikspeicher (VRAM)</span><span class="val">${bytes(x.mem_used)} / ${bytes(x.mem_total)}</span>
-        <div class="meter ${level(vp)}"><i style="width:${vp}%"></i></div></div>` : ''}
-      <div class="kv" style="margin-top:8px">
-        ${x.temp != null ? `<div><span>Temperatur</span><b>${fmt(x.temp, 0)} °C</b></div>` : ''}
-        ${x.power != null ? `<div><span>Strom</span><b>${fmt(x.power, 0)} W${x.power_limit ? ` / ${fmt(x.power_limit, 0)} W` : ''}</b></div>` : ''}
-        ${x.fan != null || x.fan_rpm != null ? `<div><span>Lüfter</span><b>${[x.fan != null ? `${fmt(x.fan, 0)} %` : '', x.fan_rpm != null ? `${fmt(x.fan_rpm, 0)} U/min` : ''].filter(Boolean).join(' · ')}</b></div>` : ''}
+    const missing = [x.power == null ? 'Stromaufnahme' : '', x.fan == null && x.fan_rpm == null ? 'Lüfter' : ''].filter(Boolean);
+    return `<div class="sec-row"><h2 class="sec">Grafikkarte</h2><span class="sec-note">${esc(x.name)}</span></div>
+      <div class="card list">
+        <div class="row"><span class="name">Auslastung</span><span class="val">${fmt(x.util, 0)} %</span>
+          <div class="meter ${level(x.util)}"><i style="width:${x.util || 0}%"></i></div></div>
+        ${vp != null ? `<div class="row"><span class="name">Grafikspeicher</span><span class="val">${bytes(x.mem_used)} / ${bytes(x.mem_total)}</span>
+          <div class="meter ${level(vp)}"><i style="width:${vp}%"></i></div></div>` : ''}
+        ${x.temp != null ? `<div class="row"><span class="name">Temperatur</span><span class="val">${fmt(x.temp, 0)} °C</span></div>` : ''}
+        ${x.power != null ? `<div class="row"><span class="name">Strom</span><span class="val">${fmt(x.power, 0)} W${x.power_limit ? ` / ${fmt(x.power_limit, 0)} W` : ''}</span></div>` : ''}
+        ${x.fan != null || x.fan_rpm != null ? `<div class="row"><span class="name">Lüfter</span><span class="val">${[x.fan != null ? `${fmt(x.fan, 0)} %` : '', x.fan_rpm != null ? `${fmt(x.fan_rpm, 0)} U/min` : ''].filter(Boolean).join(' · ')}</span></div>` : ''}
       </div>
-      ${x.power == null || (x.fan == null && x.fan_rpm == null) ? `<p class="hint">${[x.power == null ? 'Stromaufnahme' : '', x.fan == null && x.fan_rpm == null ? 'Lüfter' : ''].filter(Boolean).join(' und ')} meldet der Treiber dieser Karte nicht.</p>` : ''}${x.hint ? `<p class="hint">ⓘ ${esc(x.hint)}</p>` : ''}</section>`;
-  }).join('')}</div>` : '';
+      ${missing.length ? `<p class="hint">${missing.join(' und ')} meldet der Treiber dieser Karte nicht.</p>` : ''}
+      ${x.hint ? `<p class="hint">${esc(x.hint)}</p>` : ''}`;
+  }).join('');
 
   // Speicher
   $('disks').innerHTML = s.disks.map((d) => `<div class="row">
@@ -185,6 +193,7 @@ function render(s) {
 
   // Dienste
   $('services-card').hidden = !s.services.length;
+  $('services').hidden = !s.services.length;
   $('services').innerHTML = s.services.map((x) => `<div class="svc ${x.ok ? 'ok' : 'bad'}">
       <span class="ico" aria-hidden="true">${x.ok ? '✓' : '!'}</span>
       <span class="n">${esc(x.name)}<span class="tag">${x.kind === 'docker' ? 'Docker' : 'Dienst'}</span></span>
@@ -378,7 +387,7 @@ function lineChart(wrap, points, key, { title, unit, digits = 0, max }) {
     return;
   }
 
-  const W = Math.max(wrap.clientWidth || 0, 260), H = 130, L = 40, R = 6, T = 8, B = 20;
+  const W = Math.max((wrap.clientWidth || 0) - 32, 240), H = 130, L = 40, R = 6, T = 8, B = 20;
   const now = Date.now() / 1000, t0 = now - hours * 3600;
   const yMax = max ?? niceMax(Math.max(...vals) * 1.1);
   const x = (t) => L + ((t - t0) / (now - t0)) * (W - L - R);
@@ -582,7 +591,10 @@ async function doUpdate() {
 }
 
 $('update-go').addEventListener('click', doUpdate);
-$('update-badge').addEventListener('click', () => $('update-card').scrollIntoView({ behavior: 'smooth' }));
+$('update-badge').addEventListener('click', () => {
+  showView('overview');
+  $('update-card').scrollIntoView({ behavior: 'smooth' });
+});
 checkUpdate(false);
 setInterval(() => checkUpdate(false), 6 * 3600 * 1000);
 
@@ -601,6 +613,24 @@ document.querySelectorAll('#range button').forEach((b) => {
 let resizeTimer;
 addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(loadHistory, 200); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); loadHistory(); } });
+
+/* Reiter unten: zeigt eine Seite, merkt sich die letzte */
+function showView(name) {
+  if (!document.querySelector(`.view[data-view="${name}"]`)) name = 'overview';
+  document.querySelectorAll('.view').forEach((v) => { v.hidden = v.dataset.view !== name; });
+  document.querySelectorAll('.tabs button').forEach((b) => {
+    if (b.dataset.view === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  localStorage.setItem('view', name);
+  hideTip();
+  // Diagramme brauchen die echte Breite: erst zeichnen, wenn ihre Seite sichtbar ist
+  if (name === 'history' || name === 'power') loadHistory();
+}
+document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => {
+  showView(b.dataset.view);
+  scrollTo({ top: 0 });
+}));
+showView(localStorage.getItem('view') || 'overview');
 
 poll().then(loadHistory);
 setInterval(poll, POLL_MS);
