@@ -1,0 +1,15 @@
+[Unit]
+Description=Server-Monitor (Strom, CPU, RAM, GPU, Speicher)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# root, damit der CPU-Stromverbrauch (RAPL) gelesen werden kann
+User=root
+WorkingDirectory=/opt/server-monitor
+ExecStart=/usr/bin/python3 /opt/server-monitor/monitor.py /opt/server-monitor/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

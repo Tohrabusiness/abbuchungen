@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Server-Monitor: sammelt Messwerte (CPU, RAM, Speicher, GPU, Strom, Dienste)
+und liefert sie zusammen mit der Web-App über HTTP aus.
+
+Einzige Abhängigkeit: psutil  (apt install python3-psutil  oder  pip install psutil)
+Start:  python3 monitor.py [pfad/zur/config.json]
+"""
+import json
+import os
+import platform
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from datetime import datetime, timedelta
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import psutil
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+WEB = os.path.join(BASE, "web")
+
+DEFAULTS = {
+    "bind": "0.0.0.0",
+    "port": 8085,
+    "token": "",              # leer = kein Passwort; sonst muss die App diesen Schlüssel senden
+    "interval": 5,            # Sekunden zwischen zwei Messungen
+    "keep_days": 14,          # wie lange der Verlauf gespeichert bleibt
+    "db": os.path.join(BASE, "monitor.db"),
+    "price_per_kwh": 0.0,     # z. B. 0.32 -> Kosten in Euro werden angezeigt
+    "smart_plug": None,       # {"type": "shelly"|"shelly1"|"tasmota", "url": "http://192.168.1.50"}
+    "idle_watts": 0,          # ohne Steckdose: Grundlast (Board, Platten, Netzteil) zur Schätzung addieren
+    "services": [],           # systemd-Dienste, z. B. ["ssh", "docker", "nginx"]
+    "docker": True,           # Docker-Container anzeigen, falls Docker installiert ist
+}
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+def run(cmd, timeout=4):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return out.stdout if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- Strom
+
+class Rapl:
+    """CPU-Paketleistung über Intel/AMD RAPL (/sys/class/powercap). Braucht root."""
+
+    def __init__(self):
+        self.zones = []
+        root = "/sys/class/powercap"
+        if os.path.isdir(root):
+            for name in sorted(os.listdir(root)):
+                # nur Pakete (intel-rapl:0), keine Unterzonen (intel-rapl:0:0)
+                if name.startswith("intel-rapl:") and name.count(":") == 1:
+                    p = os.path.join(root, name)
+                    if read_file(os.path.join(p, "energy_uj")) is not None:
+                        self.zones.append(p)
+        self.last = None
+
+    def watts(self):
+        if not self.zones:
+            return None
+        now = time.monotonic()
+        vals = []
+        for z in self.zones:
+            e = num(read_file(os.path.join(z, "energy_uj")))
+            m = num(read_file(os.path.join(z, "max_energy_range_uj"))) or 2 ** 32
+            vals.append((e, m))
+        last, self.last = self.last, (now, vals)
+        if last is None or any(e is None for e, _ in vals):
+            return None
+        dt = now - last[0]
+        if dt <= 0:
+            return None
+        total = 0.0
+        for (e, m), (e0, _) in zip(vals, last[1]):
+            d = e - e0
+            if d < 0:  # Zähler übergelaufen
+                d += m
+            total += d / 1e6 / dt
+        return round(total, 1)
+
+
+def smart_plug_watts(plug):
+    """Gesamtverbrauch an der Steckdose (Shelly Gen2/Plus, Shelly Gen1, Tasmota)."""
+    if not plug or not plug.get("url"):
+        return None
+    url = plug["url"].rstrip("/")
+    kind = plug.get("type", "shelly")
+    try:
+        if kind == "tasmota":
+            data = json.load(urllib.request.urlopen(url + "/cm?cmnd=Status%208", timeout=3))
+            return num(data["StatusSNS"]["ENERGY"]["Power"])
+        if kind == "shelly1":
+            data = json.load(urllib.request.urlopen(url + "/status", timeout=3))
+            return num(data["meters"][0]["power"])
+        data = json.load(urllib.request.urlopen(url + "/rpc/Switch.GetStatus?id=0", timeout=3))
+        return num(data["apower"])
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- Grafikkarte
+
+def gpus_nvidia():
+    if not shutil.which("nvidia-smi"):
+        return []
+    fields = "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed"
+    out = run(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+    res = []
+    for line in (out or "").strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 9:
+            continue
+        res.append({
+            "name": p[1], "vendor": "NVIDIA",
+            "util": num(p[2]),
+            "mem_used": (num(p[3]) or 0) * 1024 * 1024,
+            "mem_total": (num(p[4]) or 0) * 1024 * 1024,
+            "temp": num(p[5]), "power": num(p[6]), "power_limit": num(p[7]), "fan": num(p[8]),
+        })
+    return res
+
+
+def gpus_amd_intel():
+    res = []
+    base = "/sys/class/drm"
+    if not os.path.isdir(base):
+        return res
+    for card in sorted(os.listdir(base)):
+        if not card.startswith("card") or "-" in card:
+            continue
+        dev = os.path.join(base, card, "device")
+        vendor = read_file(os.path.join(dev, "vendor"))
+        if vendor not in ("0x1002", "0x8086"):  # NVIDIA kommt über nvidia-smi
+            continue
+        busy = num(read_file(os.path.join(dev, "gpu_busy_percent")))
+        used = num(read_file(os.path.join(dev, "mem_info_vram_used")))
+        total = num(read_file(os.path.join(dev, "mem_info_vram_total")))
+        temp = power = fan = None
+        hw = os.path.join(dev, "hwmon")
+        if os.path.isdir(hw):
+            for h in os.listdir(hw):
+                hp = os.path.join(hw, h)
+                t = num(read_file(os.path.join(hp, "temp1_input")))
+                temp = t / 1000 if t is not None else temp
+                pw = num(read_file(os.path.join(hp, "power1_average")) or read_file(os.path.join(hp, "power1_input")))
+                power = round(pw / 1e6, 1) if pw is not None else power
+                rpm = num(read_file(os.path.join(hp, "fan1_input")))
+                fan = rpm if rpm is not None else fan
+        if busy is None and used is None:
+            continue  # z. B. Intel-iGPU ohne Werte: nichts Sinnvolles zu zeigen
+        res.append({
+            "name": ("AMD" if vendor == "0x1002" else "Intel") + f" GPU ({card})",
+            "vendor": "AMD" if vendor == "0x1002" else "Intel",
+            "util": busy, "mem_used": used, "mem_total": total,
+            "temp": temp, "power": power, "power_limit": None, "fan": None, "fan_rpm": fan,
+        })
+    return res
+
+
+# ---------------------------------------------------------------- Dienste
+
+def services_status(names, docker):
+    res = []
+    for n in names:
+        try:  # is-active liefert bei "inactive" einen Exitcode != 0, daher nicht run()
+            r = subprocess.run(["systemctl", "is-active", n], capture_output=True, text=True, timeout=4)
+            state = r.stdout.strip() or "unbekannt"
+        except (OSError, subprocess.SubprocessError):
+            state = "unbekannt"
+        res.append({"name": n, "kind": "systemd", "ok": state == "active", "state": state})
+    if docker and shutil.which("docker"):
+        out = run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
+        for line in (out or "").strip().splitlines():
+            p = line.split("\t")
+            if len(p) == 3:
+                res.append({"name": p[0], "kind": "docker", "ok": p[1] == "running", "state": p[2]})
+    return res
+
+
+# ---------------------------------------------------------------- Sammler
+
+class Collector:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.rapl = Rapl()
+        self.lock = threading.Lock()
+        self.snapshot = {}
+        self.db = sqlite3.connect(cfg["db"], check_same_thread=False)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS samples (ts INTEGER PRIMARY KEY, cpu REAL, mem REAL,
+                power REAL, gpu REAL, vram REAL, temp REAL);
+            CREATE TABLE IF NOT EXISTS energy (day TEXT PRIMARY KEY, wh REAL);
+        """)
+        self.db.commit()
+        self.started = time.time()
+        self.last_net = self.last_io = None
+        psutil.cpu_percent(interval=None)
+        self.services = []
+        self.services_at = 0
+
+    def db_query(self, sql, args=()):
+        with self.lock:
+            return self.db.execute(sql, args).fetchall()
+
+    def add_energy(self, watts, seconds):
+        day = datetime.now().strftime("%Y-%m-%d")
+        wh = watts * seconds / 3600
+        with self.lock:
+            self.db.execute("INSERT INTO energy(day, wh) VALUES(?, ?) ON CONFLICT(day) DO UPDATE SET wh = wh + ?",
+                            (day, wh, wh))
+            self.db.commit()
+
+    def collect(self, dt):
+        now = time.time()
+        cfg = self.cfg
+
+        cpu = psutil.cpu_percent(interval=None)
+        per_core = psutil.cpu_percent(interval=None, percpu=True)
+        freq = psutil.cpu_freq()
+        load = os.getloadavg() if hasattr(os, "getloadavg") else (0, 0, 0)
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+
+        temps = {}
+        try:
+            for chip, entries in (psutil.sensors_temperatures() or {}).items():
+                for e in entries:
+                    if e.current:
+                        temps[f"{chip} {e.label}".strip()] = round(e.current, 1)
+        except (AttributeError, OSError):
+            pass
+        cpu_temp = None
+        for key in temps:
+            if key.split()[0] in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+                cpu_temp = max(cpu_temp or 0, temps[key])
+
+        disks = []
+        seen = set()
+        for p in psutil.disk_partitions(all=False):
+            if p.device in seen or p.fstype in ("squashfs", "overlay", "tmpfs") or "/snap/" in p.mountpoint:
+                continue
+            seen.add(p.device)
+            try:
+                u = psutil.disk_usage(p.mountpoint)
+            except OSError:
+                continue
+            disks.append({"mount": p.mountpoint, "device": p.device, "fs": p.fstype,
+                          "used": u.used, "total": u.total, "percent": u.percent})
+
+        net = psutil.net_io_counters()
+        io = psutil.disk_io_counters()
+        rates = {"net_up": None, "net_down": None, "disk_read": None, "disk_write": None}
+        if self.last_net and dt > 0:
+            rates["net_up"] = (net.bytes_sent - self.last_net.bytes_sent) / dt
+            rates["net_down"] = (net.bytes_recv - self.last_net.bytes_recv) / dt
+        if io and self.last_io and dt > 0:
+            rates["disk_read"] = (io.read_bytes - self.last_io.read_bytes) / dt
+            rates["disk_write"] = (io.write_bytes - self.last_io.write_bytes) / dt
+        self.last_net, self.last_io = net, io
+
+        gpus = gpus_nvidia() + gpus_amd_intel()
+
+        cpu_w = self.rapl.watts()
+        gpu_w = sum(g["power"] for g in gpus if g.get("power") is not None) if gpus else None
+        plug_w = smart_plug_watts(cfg.get("smart_plug"))
+        if plug_w is not None:
+            total_w, source = plug_w, "Steckdose (gesamt)"
+        elif cpu_w is not None or gpu_w is not None:
+            total_w = round((cpu_w or 0) + (gpu_w or 0) + (cfg.get("idle_watts") or 0), 1)
+            source = "Schätzung: CPU + GPU" + (" + Grundlast" if cfg.get("idle_watts") else "")
+        else:
+            total_w, source = None, "keine Messquelle"
+
+        if total_w is not None and 0 < dt < cfg["interval"] * 4:
+            self.add_energy(total_w, dt)
+
+        if now - self.services_at > 30:
+            self.services = services_status(cfg.get("services") or [], cfg.get("docker"))
+            self.services_at = now
+
+        gpu0 = gpus[0] if gpus else {}
+        vram = (100 * gpu0["mem_used"] / gpu0["mem_total"]) if gpu0.get("mem_total") else None
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?)",
+                            (int(now), cpu, vm.percent, total_w, gpu0.get("util"), vram, cpu_temp))
+            self.db.commit()
+
+        snap = {
+            "time": now,
+            "host": {
+                "name": socket.gethostname(),
+                "os": f"{platform.system()} {platform.release()}",
+                "distro": read_os_name(),
+                "boot": psutil.boot_time(),
+                "uptime": now - psutil.boot_time(),
+                "monitor_since": self.started,
+            },
+            "cpu": {
+                "percent": cpu, "cores": per_core,
+                "physical": psutil.cpu_count(logical=False), "logical": psutil.cpu_count(),
+                "freq": round(freq.current) if freq else None,
+                "load": [round(x, 2) for x in load], "temp": cpu_temp,
+                "model": cpu_model(),
+            },
+            "memory": {"used": vm.total - vm.available, "total": vm.total, "percent": vm.percent,
+                       "cached": getattr(vm, "cached", 0),
+                       "swap_used": sw.used, "swap_total": sw.total, "swap_percent": sw.percent},
+            "disks": disks,
+            "io": rates,
+            "gpus": gpus,
+            "power": {"watts": total_w, "cpu": cpu_w, "gpu": gpu_w, "plug": plug_w, "source": source,
+                      "today_wh": self.energy_today(), "price": cfg.get("price_per_kwh") or 0},
+            "temps": temps,
+            "services": self.services,
+        }
+        with self.lock:
+            self.snapshot = snap
+
+    def energy_today(self):
+        day = datetime.now().strftime("%Y-%m-%d")
+        rows = self.db_query("SELECT wh FROM energy WHERE day = ?", (day,))
+        return round(rows[0][0], 1) if rows else 0.0
+
+    def prune(self):
+        cutoff = int(time.time() - self.cfg["keep_days"] * 86400)
+        with self.lock:
+            self.db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+            self.db.commit()
+
+    def loop(self):
+        last = time.monotonic()
+        n = 0
+        while True:
+            now = time.monotonic()
+            try:
+                self.collect(now - last)
+            except Exception as e:  # Monitor soll nie wegen eines Sensors abstürzen
+                print("Fehler beim Messen:", e, file=sys.stderr)
+            last = now
+            n += 1
+            if n % 720 == 0:
+                self.prune()
+            time.sleep(max(0.5, self.cfg["interval"] - (time.monotonic() - now)))
+
+    def history(self, hours):
+        since = int(time.time() - hours * 3600)
+        # auf höchstens ~300 Punkte zusammenfassen
+        bucket = max(self.cfg["interval"], int(hours * 3600 / 300))
+        rows = self.db_query(
+            "SELECT (ts / ?) * ?, AVG(cpu), AVG(mem), AVG(power), AVG(gpu), AVG(vram), AVG(temp) "
+            "FROM samples WHERE ts >= ? GROUP BY ts / ? ORDER BY 1", (bucket, bucket, since, bucket))
+        keys = ["t", "cpu", "mem", "power", "gpu", "vram", "temp"]
+        return {"bucket": bucket, "points": [
+            {k: (round(v, 1) if isinstance(v, float) else v) for k, v in zip(keys, r)} for r in rows]}
+
+    def energy_days(self, days):
+        since = (datetime.now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+        rows = self.db_query("SELECT day, wh FROM energy WHERE day >= ? ORDER BY day", (since,))
+        return [{"day": d, "wh": round(w, 1)} for d, w in rows]
+
+
+_os_name = None
+
+
+def read_os_name():
+    global _os_name
+    if _os_name is None:
+        _os_name = ""
+        for line in (read_file("/etc/os-release") or "").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                _os_name = line.split("=", 1)[1].strip('"')
+    return _os_name
+
+
+_cpu_model = None
+
+
+def cpu_model():
+    global _cpu_model
+    if _cpu_model is None:
+        _cpu_model = platform.processor() or ""
+        for line in (read_file("/proc/cpuinfo") or "").splitlines():
+            if line.startswith("model name"):
+                _cpu_model = line.split(":", 1)[1].strip()
+                break
+    return _cpu_model
+
+
+# ---------------------------------------------------------------- HTTP
+
+def make_handler(collector, cfg):
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=WEB, **kw)
+
+        def log_message(self, *a):
+            pass
+
+        def send_json(self, data, code=200):
+            body = json.dumps(data).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if not u.path.startswith("/api/"):
+                return super().do_GET()
+            q = parse_qs(u.query)
+            token = cfg.get("token")
+            if token:
+                given = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+                if given != token:
+                    return self.send_json({"error": "Zugriffsschlüssel fehlt oder falsch"}, 401)
+            try:
+                if u.path == "/api/status":
+                    with collector.lock:
+                        snap = collector.snapshot
+                    return self.send_json(snap or {"starting": True})
+                if u.path == "/api/history":
+                    hours = min(max(float(q.get("hours", ["24"])[0]), 0.1), cfg["keep_days"] * 24)
+                    return self.send_json(collector.history(hours))
+                if u.path == "/api/energy":
+                    days = min(max(int(q.get("days", ["14"])[0]), 1), 366)
+                    return self.send_json(collector.energy_days(days))
+            except ValueError:
+                return self.send_json({"error": "ungültiger Parameter"}, 400)
+            self.send_json({"error": "nicht gefunden"}, 404)
+
+    return Handler
+
+
+def main():
+    cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(BASE, "config.json")
+    cfg = load_config(cfg_path)
+    collector = Collector(cfg)
+    threading.Thread(target=collector.loop, daemon=True).start()
+    server = ThreadingHTTPServer((cfg["bind"], cfg["port"]), make_handler(collector, cfg))
+    print(f"Server-Monitor läuft auf http://{cfg['bind']}:{cfg['port']}  (Config: {cfg_path})")
+    if not collector.rapl.zones:
+        print("Hinweis: keine RAPL-Werte lesbar (CPU-Strom). Als root starten oder Steckdose konfigurieren.")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

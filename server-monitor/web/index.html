@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Server-Monitor</title>
+  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1 id="host">Server</h1>
+      <p class="sub" id="hostinfo">verbinde …</p>
+    </div>
+    <div class="pill" id="status" data-state="wait"><span class="dot"></span><span id="status-text">Verbinde</span></div>
+  </header>
+
+  <div class="banner" id="offline" hidden>
+    <strong>⚠︎ Server nicht erreichbar</strong>
+    <span id="offline-text"></span>
+  </div>
+
+  <main>
+    <section class="tiles" id="tiles"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Verlauf</h2>
+        <div class="seg" id="range" role="tablist">
+          <button data-h="1">1 Std</button>
+          <button data-h="6">6 Std</button>
+          <button data-h="24" class="on">24 Std</button>
+          <button data-h="168">7 Tage</button>
+        </div>
+      </div>
+      <div class="charts" id="charts"></div>
+      <p class="hint">Lücken in den Linien = Server oder Monitor war aus.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Stromverbrauch pro Tag <span class="muted" style="font-size:13px;font-weight:500">in kWh</span></h2>
+        <span class="muted" id="energy-sum"></span>
+      </div>
+      <div id="energy"></div>
+      <p class="hint" id="power-source"></p>
+    </section>
+
+    <section id="gpus"></section>
+
+    <section class="card">
+      <h2>Speicher</h2>
+      <div id="disks"></div>
+    </section>
+
+    <section class="card">
+      <h2>System</h2>
+      <div id="system"></div>
+    </section>
+
+    <section class="card" id="services-card">
+      <h2>Dienste</h2>
+      <div id="services"></div>
+    </section>
+  </main>
+
+  <div class="tip" id="tip" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

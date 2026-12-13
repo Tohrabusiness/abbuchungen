@@ -1,0 +1,366 @@
+/* Server-Monitor – Web-App
+ * Fragt alle 3 s den aktuellen Zustand ab, alle 30 s den Verlauf.
+ * Antwortet der Server nicht, wird er als "Offline" angezeigt. */
+'use strict';
+
+const POLL_MS = 3000;
+const HISTORY_MS = 30000;
+const $ = (id) => document.getElementById(id);
+
+let hours = Number(localStorage.getItem('range') || 24);
+let lastOk = null;      // Zeitpunkt der letzten erfolgreichen Antwort
+let last = null;        // letzter Status
+let history = null;
+
+/* ------------------------------------------------------------ Formatierung */
+
+const nf = (d) => new Intl.NumberFormat('de-DE', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmt = (v, d = 0) => (v == null || Number.isNaN(v) ? '–' : nf(d).format(v));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function bytes(b, d = 1) {
+  if (b == null) return '–';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let i = 0;
+  while (Math.abs(b) >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return `${fmt(b, i < 2 ? 0 : d)} ${u[i]}`;
+}
+const rate = (b) => (b == null ? '–' : `${bytes(b)}/s`);
+
+function duration(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d) return `${d} T ${h} Std`;
+  if (h) return `${h} Std ${m} Min`;
+  if (m) return `${m} Min`;
+  return `${sec} s`;
+}
+const clock = (t) => new Date(t * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+const dateTime = (t) => new Date(t * 1000).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+const level = (p) => (p >= 90 ? 'bad' : p >= 75 ? 'warn' : '');
+
+/* ------------------------------------------------------------ Netzwerk */
+
+async function api(path) {
+  const headers = {};
+  const token = localStorage.getItem('token');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const res = await fetch(path, { headers, cache: 'no-store', signal: ctrl.signal });
+    if (res.status === 401) {
+      const t = prompt('Zugriffsschlüssel für den Server-Monitor (steht in config.json unter "token"):');
+      if (t) { localStorage.setItem('token', t.trim()); return api(path); }
+      throw new Error('Kein Zugriff');
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function poll() {
+  try {
+    const s = await api('api/status');
+    if (s.starting) return;
+    last = s;
+    lastOk = Date.now();
+    // Messwerte älter als 30 s: Monitor hängt, obwohl der Webserver antwortet
+    const stale = Date.now() / 1000 - s.time > 30;
+    setOnline(!stale, stale ? `Letzte Messung ${clock(s.time)} Uhr – Messung hängt` : '');
+    render(s);
+  } catch (e) {
+    setOnline(false, lastOk
+      ? `Zuletzt erreichbar: ${new Date(lastOk).toLocaleTimeString('de-DE')} Uhr (vor ${duration((Date.now() - lastOk) / 1000)})`
+      : 'Noch keine Verbindung seit dem Öffnen der App.');
+  }
+}
+
+async function loadHistory() {
+  try {
+    const [h, e] = await Promise.all([api(`api/history?hours=${hours}`), api('api/energy?days=14')]);
+    history = h;
+    renderCharts();
+    renderEnergy(e);
+  } catch (_) { /* Offline-Anzeige übernimmt poll() */ }
+}
+
+function setOnline(ok, text) {
+  const pill = $('status');
+  pill.dataset.state = ok ? 'ok' : 'bad';
+  $('status-text').textContent = ok ? 'Online' : 'Offline';
+  $('offline').hidden = ok;
+  $('offline-text').textContent = text;
+  document.title = ok ? `${last?.host?.name || 'Server'} · Online` : '⚠︎ Offline · Server-Monitor';
+}
+
+/* ------------------------------------------------------------ Anzeige */
+
+function tile(label, value, unit, foot) {
+  return `<div class="tile"><div class="label">${esc(label)}</div>
+    <div class="value">${value}<small>${esc(unit)}</small></div>
+    <div class="foot">${foot || '&nbsp;'}</div></div>`;
+}
+
+function render(s) {
+  const p = s.power, m = s.memory, c = s.cpu, g = s.gpus[0];
+  $('host').textContent = s.host.name;
+  $('hostinfo').textContent = `${s.host.distro || s.host.os} · läuft seit ${duration(s.host.uptime)} (Start ${dateTime(s.host.boot)})`;
+
+  const kwh = p.today_wh / 1000;
+  let tiles = '';
+  tiles += tile('Strom jetzt', fmt(p.watts, 0), ' W', esc(p.source));
+  tiles += tile('Heute', fmt(kwh, 2), ' kWh', p.price ? `≈ ${fmt(kwh * p.price, 2)} € seit 0 Uhr` : 'seit 0 Uhr');
+  tiles += tile('CPU', fmt(c.percent, 0), ' %', [c.temp != null ? `${fmt(c.temp, 0)} °C` : '', c.freq ? `${fmt(c.freq / 1000, 2)} GHz` : ''].filter(Boolean).join(' · '));
+  tiles += tile('RAM', fmt(m.percent, 0), ' %', `${bytes(m.used)} von ${bytes(m.total)}`);
+  if (g) tiles += tile('Grafikkarte', fmt(g.util, 0), ' %', g.mem_total ? `VRAM ${bytes(g.mem_used)} / ${bytes(g.mem_total)}` : esc(g.name));
+  tiles += tile('Laufzeit', esc(duration(s.host.uptime)), '', `seit ${dateTime(s.host.boot)}`);
+  $('tiles').innerHTML = tiles;
+
+  $('power-source').textContent = `Messquelle: ${p.source}` +
+    (p.cpu != null ? ` · CPU ${fmt(p.cpu, 0)} W` : '') + (p.gpu != null ? ` · GPU ${fmt(p.gpu, 0)} W` : '') +
+    (p.plug == null ? ' · Für den echten Gesamtverbrauch eine Shelly- oder Tasmota-Steckdose eintragen.' : '');
+
+  // Grafikkarten
+  $('gpus').innerHTML = s.gpus.length ? `<div class="gpu-grid">${s.gpus.map((x) => {
+    const vp = x.mem_total ? (100 * x.mem_used) / x.mem_total : null;
+    return `<section class="card"><h2>${esc(x.name)}</h2>
+      <div class="row"><span class="name">Auslastung</span><span class="val">${fmt(x.util, 0)} %</span>
+        <div class="meter ${level(x.util)}"><i style="width:${x.util || 0}%"></i></div></div>
+      ${vp != null ? `<div class="row"><span class="name">Grafikspeicher (VRAM)</span><span class="val">${bytes(x.mem_used)} / ${bytes(x.mem_total)}</span>
+        <div class="meter ${level(vp)}"><i style="width:${vp}%"></i></div></div>` : ''}
+      <div class="kv" style="margin-top:8px">
+        <div><span>Temperatur</span><b>${x.temp != null ? `${fmt(x.temp, 0)} °C` : '–'}</b></div>
+        <div><span>Strom</span><b>${x.power != null ? `${fmt(x.power, 0)} W` : '–'}${x.power_limit ? ` / ${fmt(x.power_limit, 0)} W` : ''}</b></div>
+        <div><span>Lüfter</span><b>${x.fan != null ? `${fmt(x.fan, 0)} %` : x.fan_rpm != null ? `${fmt(x.fan_rpm, 0)} U/min` : '–'}</b></div>
+      </div></section>`;
+  }).join('')}</div>` : '';
+
+  // Speicher
+  $('disks').innerHTML = s.disks.map((d) => `<div class="row">
+      <span class="name">${esc(d.mount)} <span class="tag">${esc(d.fs)}</span></span>
+      <span class="val">${bytes(d.used)} / ${bytes(d.total)} · ${fmt(d.percent, 0)} %</span>
+      <div class="meter ${level(d.percent)}"><i style="width:${d.percent}%"></i></div></div>`).join('') +
+    `<div class="row"><span class="name">Lesen / Schreiben</span><span class="val">${rate(s.io.disk_read)} / ${rate(s.io.disk_write)}</span></div>`;
+
+  // System
+  const temps = Object.entries(s.temps).slice(0, 8)
+    .map(([k, v]) => `<div><span>${esc(k)}</span><b>${fmt(v, 0)} °C</b></div>`).join('');
+  $('system').innerHTML = `<div class="kv">
+      <div><span>Prozessor</span><b>${esc(c.model || '–')}</b></div>
+      <div><span>Kerne / Threads</span><b>${c.physical ?? '–'} / ${c.logical}</b></div>
+      <div><span>Last (1 / 5 / 15 Min)</span><b>${c.load.map((x) => fmt(x, 2)).join(' / ')}</b></div>
+      <div><span>RAM belegt</span><b>${bytes(m.used)} / ${bytes(m.total)}</b></div>
+      <div><span>Swap</span><b>${m.swap_total ? `${bytes(m.swap_used)} / ${bytes(m.swap_total)}` : 'keiner'}</b></div>
+      <div><span>Netz ↑ / ↓</span><b>${rate(s.io.net_up)} / ${rate(s.io.net_down)}</b></div>
+      <div><span>System</span><b>${esc(s.host.os)}</b></div>
+      ${temps}
+    </div>
+    <div class="cores" title="Auslastung je CPU-Thread">${c.cores.map((v, i) =>
+      `<div class="core" title="Thread ${i}: ${fmt(v, 0)} %"><i style="height:${v}%"></i><span>${fmt(v, 0)}</span></div>`).join('')}</div>`;
+
+  // Dienste
+  $('services-card').hidden = !s.services.length;
+  $('services').innerHTML = s.services.map((x) => `<div class="svc ${x.ok ? 'ok' : 'bad'}">
+      <span class="ico" aria-hidden="true">${x.ok ? '✓' : '!'}</span>
+      <span class="n">${esc(x.name)}<span class="tag">${x.kind === 'docker' ? 'Docker' : 'Dienst'}</span></span>
+      <span class="s">${x.ok ? 'läuft' : 'läuft nicht'} · ${esc(x.state)}</span></div>`).join('');
+}
+
+/* ------------------------------------------------------------ Diagramme */
+
+const SVG = 'http://www.w3.org/2000/svg';
+const tick = (v) => new Intl.NumberFormat('de-DE', { maximumFractionDigits: 2 }).format(v);
+const tip = $('tip');
+
+function niceMax(v) {
+  if (!v || v <= 0) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+
+function showTip(html, x, y) {
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  let left = x + 14, top = y - r.height - 10;
+  if (left + r.width > innerWidth - 8) left = x - r.width - 14;
+  if (top < 8) top = y + 16;
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+const hideTip = () => { tip.hidden = true; };
+
+function lineChart(wrap, points, key, { title, unit, digits = 0, max }) {
+  const vals = points.map((p) => p[key]).filter((v) => v != null);
+  const cur = vals.length ? vals[vals.length - 1] : null;
+  const avg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  wrap.innerHTML = `<h3>${esc(title)} <span>Ø ${fmt(avg, digits)} ${unit} · max ${fmt(vals.length ? Math.max(...vals) : null, digits)} ${unit}</span></h3>`;
+  if (!vals.length) {
+    wrap.insertAdjacentHTML('beforeend', '<div class="empty">Noch keine Daten</div>');
+    return;
+  }
+
+  const W = Math.max(wrap.clientWidth || 0, 260), H = 130, L = 40, R = 6, T = 8, B = 20;
+  const now = Date.now() / 1000, t0 = now - hours * 3600;
+  const yMax = max ?? niceMax(Math.max(...vals) * 1.1);
+  const x = (t) => L + ((t - t0) / (now - t0)) * (W - L - R);
+  const y = (v) => T + (1 - v / yMax) * (H - T - B);
+  const gap = history.bucket * 3 + 15;
+
+  let line = '', area = '', seg = [];
+  const flush = () => {
+    if (!seg.length) return;
+    line += 'M' + seg.map((p) => `${x(p.t).toFixed(1)},${y(p[key]).toFixed(1)}`).join('L');
+    area += `M${x(seg[0].t).toFixed(1)},${y(0)}` + seg.map((p) => `L${x(p.t).toFixed(1)},${y(p[key]).toFixed(1)}`).join('') +
+      `L${x(seg[seg.length - 1].t).toFixed(1)},${y(0)}Z`;
+    seg = [];
+  };
+  let prev = null;
+  for (const p of points) {
+    if (p[key] == null || (prev && p.t - prev.t > gap)) flush();
+    if (p[key] != null) seg.push(p);
+    prev = p;
+  }
+  flush();
+
+  let grid = '';
+  for (const f of [0, 0.5, 1]) {
+    const v = yMax * f;
+    grid += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>` +
+      `<text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${tick(v)}</text>`;
+  }
+  const ticks = 4;
+  for (let i = 0; i <= ticks; i++) {
+    const t = t0 + ((now - t0) * i) / ticks;
+    const lbl = hours > 48 ? new Date(t * 1000).toLocaleDateString('de-DE', { weekday: 'short' }) : clock(t);
+    grid += `<text x="${x(t)}" y="${H - 4}" text-anchor="${i === 0 ? 'start' : i === ticks ? 'end' : 'middle'}">${lbl}</text>`;
+  }
+
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${title}, aktuell ${fmt(cur, digits)} ${unit}`);
+  svg.innerHTML = `${grid}<path class="area" d="${area}"/><path class="line" d="${line}"/>
+    <line class="cross" y1="${T}" y2="${H - B}" visibility="hidden"/><circle class="marker" r="4.5" visibility="hidden"/>`;
+  const cross = svg.querySelector('.cross'), marker = svg.querySelector('.marker');
+  const withVal = points.filter((p) => p[key] != null);
+
+  svg.addEventListener('pointermove', (ev) => {
+    const r = svg.getBoundingClientRect();
+    const t = t0 + ((ev.clientX - r.left) / r.width * W - L) / (W - L - R) * (now - t0);
+    let best = withVal[0];
+    for (const p of withVal) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+    const px = x(best.t), py = y(best[key]);
+    cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('visibility', 'visible');
+    marker.setAttribute('cx', px); marker.setAttribute('cy', py); marker.setAttribute('visibility', 'visible');
+    showTip(`<b>${fmt(best[key], digits)} ${unit}</b><br>${hours > 24 ? dateTime(best.t) : clock(best.t)} Uhr`,
+      r.left + (px / W) * r.width, r.top + (py / H) * r.height);
+  });
+  svg.addEventListener('pointerleave', () => {
+    cross.setAttribute('visibility', 'hidden'); marker.setAttribute('visibility', 'hidden'); hideTip();
+  });
+  wrap.appendChild(svg);
+}
+
+function renderCharts() {
+  if (!history) return;
+  const pts = history.points;
+  const box = $('charts');
+  box.innerHTML = '';
+  const defs = [
+    ['power', { title: 'Strom', unit: 'W' }],
+    ['cpu', { title: 'CPU-Auslastung', unit: '%', max: 100 }],
+    ['mem', { title: 'RAM belegt', unit: '%', max: 100 }],
+    ['gpu', { title: 'Grafikkarte', unit: '%', max: 100 }],
+    ['vram', { title: 'Grafikspeicher (VRAM)', unit: '%', max: 100 }],
+    ['temp', { title: 'CPU-Temperatur', unit: '°C' }],
+  ];
+  // erst alle Felder einhängen, dann messen und zeichnen – sonst stimmt die Breite nicht
+  const shown = defs.filter(([key]) => !['gpu', 'vram', 'temp'].includes(key) || pts.some((p) => p[key] != null));
+  const wraps = shown.map(() => box.appendChild(Object.assign(document.createElement('div'), { className: 'chart' })));
+  shown.forEach(([key, opt], i) => lineChart(wraps[i], pts, key, opt));
+}
+
+function renderEnergy(list) {
+  const box = $('energy');
+  const byDay = Object.fromEntries(list.map((d) => [d.day, d.wh / 1000]));
+  const days = [];
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    days.push({ key, date: d, kwh: byDay[key] ?? null, today: i === 0 });
+  }
+  const price = last?.power?.price || 0;
+  const full = days.filter((d) => d.kwh != null && !d.today);
+  const sum = days.reduce((a, d) => a + (d.kwh || 0), 0);
+  $('energy-sum').textContent = full.length
+    ? `14 Tage: ${fmt(sum, 1)} kWh${price ? ` ≈ ${fmt(sum * price, 2)} €` : ''} · Ø ${fmt(full.reduce((a, d) => a + d.kwh, 0) / full.length, 2)} kWh/Tag`
+    : '';
+  if (!list.length) { box.innerHTML = '<div class="empty">Noch keine Daten – der Verbrauch wird ab jetzt mitgezählt.</div>'; return; }
+
+  const W = Math.max(box.clientWidth, 260), H = 170, L = 40, R = 4, T = 8, B = 34;
+  const yMax = niceMax(Math.max(...days.map((d) => d.kwh || 0)) * 1.1);
+  const slot = (W - L - R) / days.length, bw = Math.max(4, slot - 6);
+  const y = (v) => T + (1 - v / yMax) * (H - T - B);
+  let g = '';
+  for (const f of [0, 0.5, 1]) {
+    g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(yMax * f)}" y2="${y(yMax * f)}"/>` +
+      `<text x="${L - 6}" y="${y(yMax * f) + 4}" text-anchor="end">${tick(yMax * f)}</text>`;
+  }
+  days.forEach((d, i) => {
+    const cx = L + slot * i + slot / 2;
+    if (d.kwh != null) {
+      const top = y(d.kwh), h = Math.max(y(0) - top, 1), r = Math.min(4, bw / 2, h);
+      // nur oben abgerundet, unten bündig auf der Grundlinie
+      g += `<path class="bar${d.today ? ' today' : ''}" data-i="${i}" d="M${cx - bw / 2},${y(0)}V${top + r}q0,-${r} ${r},-${r}H${cx + bw / 2 - r}q${r},0 ${r},${r}V${y(0)}Z"/>`;
+    }
+    if (days.length <= 14 && (slot > 26 || i % 2 === 0)) {
+      g += `<text x="${cx}" y="${H - 18}" text-anchor="middle">${d.date.toLocaleDateString('de-DE', { weekday: 'short' }).replace('.', '')}</text>` +
+        `<text x="${cx}" y="${H - 4}" text-anchor="middle">${d.date.getDate()}.</text>`;
+    }
+    g += `<rect x="${L + slot * i}" y="${T}" width="${slot}" height="${H - T - B}" fill="transparent" data-i="${i}"/>`;
+  });
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Stromverbrauch der letzten 14 Tage">${g}</svg>`;
+  const svg = box.firstChild;
+  svg.addEventListener('pointermove', (ev) => {
+    const i = ev.target.dataset?.i;
+    svg.querySelectorAll('.bar.hover').forEach((b) => b.classList.remove('hover'));
+    if (i == null) return hideTip();
+    const d = days[i];
+    svg.querySelector(`.bar[data-i="${i}"]`)?.classList.add('hover');
+    showTip(`<b>${d.kwh != null ? `${fmt(d.kwh, 2)} kWh` : 'keine Daten'}</b>${d.kwh != null && price ? ` · ${fmt(d.kwh * price, 2)} €` : ''}<br>` +
+      `${d.date.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' })}${d.today ? ' (bis jetzt)' : ''}`,
+      ev.clientX, ev.clientY);
+  });
+  svg.addEventListener('pointerleave', () => {
+    svg.querySelectorAll('.bar.hover').forEach((b) => b.classList.remove('hover'));
+    hideTip();
+  });
+}
+
+/* ------------------------------------------------------------ Start */
+
+document.querySelectorAll('#range button').forEach((b) => {
+  b.classList.toggle('on', Number(b.dataset.h) === hours);
+  b.addEventListener('click', () => {
+    hours = Number(b.dataset.h);
+    localStorage.setItem('range', hours);
+    document.querySelectorAll('#range button').forEach((x) => x.classList.toggle('on', x === b));
+    loadHistory();
+  });
+});
+
+let resizeTimer;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(loadHistory, 200); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); loadHistory(); } });
+
+poll().then(loadHistory);
+setInterval(poll, POLL_MS);
+setInterval(loadHistory, HISTORY_MS);
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

@@ -21,3 +21,7 @@ Alle Daten liegen nur lokal im Browser (IndexedDB). Sicherung über "Daten" (Exp
 ## Tests
 
     node tests/logic.test.js
+
+## Server-Monitor
+
+Im Ordner [`server-monitor`](server-monitor/README.md) liegt eine eigenständige App, um einen Linux-Server zu überwachen (Strom, CPU, RAM, Grafikkarte, Speicher, Dienste, online/offline).

@@ -1,0 +1,11 @@
+{
+  "port": 8085,
+  "token": "",
+  "interval": 5,
+  "keep_days": 14,
+  "price_per_kwh": 0.32,
+  "idle_watts": 0,
+  "smart_plug": null,
+  "services": ["ssh", "docker"],
+  "docker": true
+}
