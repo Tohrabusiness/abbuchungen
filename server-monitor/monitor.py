@@ -218,7 +218,7 @@ def gpus_sysfs(skip_nvidia):
         busy = num(read_file(os.path.join(dev, "gpu_busy_percent")))
         used = num(read_file(os.path.join(dev, "mem_info_vram_used")))
         total = num(read_file(os.path.join(dev, "mem_info_vram_total")))
-        temp = power = fan = None
+        temp = power = fan = fan_pct = None
         hw = os.path.join(dev, "hwmon")
         if os.path.isdir(hw):
             for h in os.listdir(hw):
@@ -229,6 +229,9 @@ def gpus_sysfs(skip_nvidia):
                 power = round(pw / 1e6, 1) if pw is not None else power
                 rpm = num(read_file(os.path.join(hp, "fan1_input")))
                 fan = rpm if rpm is not None else fan
+                pwm = num(read_file(os.path.join(hp, "pwm1")))
+                if pwm is not None and fan_pct is None:
+                    fan_pct = round(pwm / 255 * 100)
         hint = None
         if vendor == "AMD" and busy is None:
             rt = radeontop(slot)
@@ -245,7 +248,7 @@ def gpus_sysfs(skip_nvidia):
         res.append({
             "name": pci_name(slot, f"{vendor} GPU ({card})"), "vendor": vendor,
             "util": busy, "mem_used": used, "mem_total": total,
-            "temp": temp, "power": power, "power_limit": None, "fan": None, "fan_rpm": fan,
+            "temp": temp, "power": power, "power_limit": None, "fan": fan_pct, "fan_rpm": fan,
             "hint": hint,
         })
     # Karten mit Messwerten zuerst (dedizierte Karte vor der Prozessorgrafik)
@@ -255,14 +258,38 @@ def gpus_sysfs(skip_nvidia):
 
 # ---------------------------------------------------------------- Dienste
 
+def fans():
+    res = []
+    try:
+        for chip, entries in (psutil.sensors_fans() or {}).items():
+            for i, e in enumerate(entries):
+                res.append({"name": f"{chip} {e.label or i + 1}".strip(), "rpm": e.current})
+    except (AttributeError, OSError):
+        pass
+    return res
+
+
 def services_status(names, docker):
     res = []
-    for n in names:
+    def unit_state(n):
         try:  # is-active liefert bei "inactive" einen Exitcode != 0, daher nicht run()
+            load = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", n],
+                                  capture_output=True, text=True, timeout=4).stdout.strip()
+            if load == "not-found":
+                return None
             r = subprocess.run(["systemctl", "is-active", n], capture_output=True, text=True, timeout=4)
-            state = r.stdout.strip() or "unbekannt"
+            return r.stdout.strip() or "unbekannt"
         except (OSError, subprocess.SubprocessError):
-            state = "unbekannt"
+            return "unbekannt"
+
+    alias = {"ssh": "sshd", "sshd": "ssh"}  # Debian/Ubuntu: ssh, Fedora/Arch: sshd
+    for n in names:
+        state = unit_state(n)
+        if state is None and n in alias and unit_state(alias[n]) is not None:
+            n = alias[n]
+            state = unit_state(n)
+        if state is None:
+            state = "nicht installiert"
         res.append({"name": n, "kind": "systemd", "ok": state == "active", "state": state})
     if docker and shutil.which("docker"):
         out = run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
@@ -358,13 +385,15 @@ class Collector:
         gpus = nv + gpus_sysfs(skip_nvidia=bool(nv))
 
         cpu_w = self.rapl.watts()
-        gpu_w = sum(g["power"] for g in gpus if g.get("power") is not None) if gpus else None
+        gpu_ws = [g["power"] for g in gpus if g.get("power") is not None]
+        gpu_w = round(sum(gpu_ws), 1) if gpu_ws else None
         plug_w = smart_plug_watts(cfg.get("smart_plug"))
         if plug_w is not None:
             total_w, source = plug_w, "Steckdose (gesamt)"
         elif cpu_w is not None or gpu_w is not None:
             total_w = round((cpu_w or 0) + (gpu_w or 0) + (cfg.get("idle_watts") or 0), 1)
-            source = "Schätzung: CPU + GPU" + (" + Grundlast" if cfg.get("idle_watts") else "")
+            parts = [p for p, v in (("CPU", cpu_w), ("GPU", gpu_w)) if v is not None]
+            source = "Schätzung: " + " + ".join(parts) + (" + Grundlast" if cfg.get("idle_watts") else "")
         else:
             total_w, source = None, "keine Messquelle"
 
@@ -408,6 +437,7 @@ class Collector:
             "power": {"watts": total_w, "cpu": cpu_w, "gpu": gpu_w, "plug": plug_w, "source": source,
                       "today_wh": self.energy_today(), "price": cfg.get("price_per_kwh") or 0},
             "temps": temps,
+            "fans": fans(),
             "services": self.services,
         }
         with self.lock:
@@ -620,15 +650,41 @@ def make_handler(collector, cfg, updater):
             # Eigener Header: fremde Webseiten können so keinen Update-Klick auslösen
             if self.headers.get("X-Monitor-Update") != "1":
                 return self.send_json({"error": "Header fehlt"}, 400)
+            result = {"ok": True, "updated": False}
             try:
-                lat = updater.install()
-            except Exception as e:
-                return self.send_json({"error": f"Update fehlgeschlagen: {e}"}, 500)
-            self.send_json({"ok": True, "installed": lat})
+                st = updater.status(force=True)
+                if st.get("error"):
+                    result["warning"] = st["error"]
+                elif st.get("available"):
+                    result["installed"] = updater.install()
+                    result["updated"] = True
+            except Exception as e:  # trotzdem neu starten, nur ohne neue Version
+                result["warning"] = f"Update fehlgeschlagen: {e}"
+            self.send_json(result)
             restart_soon()
+
+        def end_headers(self):
+            if not self.path.startswith("/api/"):
+                self.send_header("Cache-Control", "no-cache")
+            super().end_headers()
+
+        def send_index(self):
+            path = os.path.join(WEB, "index.html")
+            with open(path, encoding="utf-8") as f:
+                html = f.read()
+            v = int(max(os.path.getmtime(os.path.join(WEB, n)) for n in ("index.html", "app.js", "style.css")))
+            html = html.replace('src="app.js"', f'src="app.js?v={v}"').replace('href="style.css"', f'href="style.css?v={v}"')
+            body = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             u = urlparse(self.path)
+            if u.path in ("/", "/index.html"):
+                return self.send_index()
             if not u.path.startswith("/api/"):
                 return super().do_GET()
             q = parse_qs(u.query)

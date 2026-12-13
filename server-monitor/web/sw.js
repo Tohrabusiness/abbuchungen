@@ -1,7 +1,7 @@
 /* Service Worker: hält die App-Oberfläche vor, damit sie auch startet,
  * wenn der Server aus ist – und dann "Offline" anzeigen kann.
  * Messwerte (/api/) werden nie zwischengespeichert. */
-const CACHE = 'server-monitor-v3';
+const CACHE = 'server-monitor-v4';
 const ASSETS = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (e) => {
@@ -19,12 +19,12 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.pathname.includes('/api/')) return;
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, { cache: 'no-store' })
       .then((res) => {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(e.request, copy));
         return res;
       })
-      .catch(() => caches.match(e.request).then((r) => r || caches.match('./index.html')))
+      .catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || caches.match('./index.html')))
   );
 });

@@ -120,7 +120,7 @@ function render(s) {
   $('tiles').innerHTML = tiles;
 
   $('power-source').textContent = `Messquelle: ${p.source}` +
-    (p.cpu != null ? ` · CPU ${fmt(p.cpu, 0)} W` : '') + (p.gpu != null ? ` · GPU ${fmt(p.gpu, 0)} W` : '') +
+    (p.cpu != null ? ` · CPU ${fmt(p.cpu, 0)} W` : '') + (p.gpu != null ? ` · GPU ${fmt(p.gpu, 0)} W` : s.gpus.length ? ' · GPU-Strom wird von der Karte nicht gemeldet' : '') +
     (p.plug == null ? ' · Für den echten Gesamtverbrauch eine Shelly- oder Tasmota-Steckdose eintragen.' : '');
 
   // Grafikkarten
@@ -132,10 +132,11 @@ function render(s) {
       ${vp != null ? `<div class="row"><span class="name">Grafikspeicher (VRAM)</span><span class="val">${bytes(x.mem_used)} / ${bytes(x.mem_total)}</span>
         <div class="meter ${level(vp)}"><i style="width:${vp}%"></i></div></div>` : ''}
       <div class="kv" style="margin-top:8px">
-        <div><span>Temperatur</span><b>${x.temp != null ? `${fmt(x.temp, 0)} °C` : '–'}</b></div>
-        <div><span>Strom</span><b>${x.power != null ? `${fmt(x.power, 0)} W` : '–'}${x.power_limit ? ` / ${fmt(x.power_limit, 0)} W` : ''}</b></div>
-        <div><span>Lüfter</span><b>${x.fan != null ? `${fmt(x.fan, 0)} %` : x.fan_rpm != null ? `${fmt(x.fan_rpm, 0)} U/min` : '–'}</b></div>
-      </div>${x.hint ? `<p class="hint">ⓘ ${esc(x.hint)}</p>` : ''}</section>`;
+        ${x.temp != null ? `<div><span>Temperatur</span><b>${fmt(x.temp, 0)} °C</b></div>` : ''}
+        ${x.power != null ? `<div><span>Strom</span><b>${fmt(x.power, 0)} W${x.power_limit ? ` / ${fmt(x.power_limit, 0)} W` : ''}</b></div>` : ''}
+        ${x.fan != null || x.fan_rpm != null ? `<div><span>Lüfter</span><b>${[x.fan != null ? `${fmt(x.fan, 0)} %` : '', x.fan_rpm != null ? `${fmt(x.fan_rpm, 0)} U/min` : ''].filter(Boolean).join(' · ')}</b></div>` : ''}
+      </div>
+      ${x.power == null || (x.fan == null && x.fan_rpm == null) ? `<p class="hint">${[x.power == null ? 'Stromaufnahme' : '', x.fan == null && x.fan_rpm == null ? 'Lüfter' : ''].filter(Boolean).join(' und ')} meldet der Treiber dieser Karte nicht.</p>` : ''}${x.hint ? `<p class="hint">ⓘ ${esc(x.hint)}</p>` : ''}</section>`;
   }).join('')}</div>` : '';
 
   // Speicher
@@ -157,6 +158,7 @@ function render(s) {
       <div><span>Netz ↑ / ↓</span><b>${rate(s.io.net_up)} / ${rate(s.io.net_down)}</b></div>
       <div><span>System</span><b>${esc(s.host.os)}</b></div>
       ${temps}
+      ${(s.fans || []).map((f) => `<div><span>Lüfter ${esc(f.name)}</span><b>${fmt(f.rpm, 0)} U/min</b></div>`).join('')}
     </div>
     <div class="cores" title="Auslastung je CPU-Thread">${c.cores.map((v, i) =>
       `<div class="core" title="Thread ${i}: ${fmt(v, 0)} %"><i style="height:${v}%"></i><span>${fmt(v, 0)}</span></div>`).join('')}</div>`;
@@ -349,65 +351,64 @@ const dateLong = (iso) => new Date(iso).toLocaleString('de-DE', { day: 'numeric'
 
 async function checkUpdate(force) {
   const info = $('update-info');
+  const done = sessionStorage.getItem('update-msg');
+  if (done) {  // Meldung nach dem Neustart einmal anzeigen
+    sessionStorage.removeItem('update-msg');
+    info.textContent = done;
+    return;
+  }
   info.classList.remove('err');
-  if (force) info.textContent = 'Frage GitHub …';
   try {
     const u = await api(`api/update${force ? '?force=1' : ''}`);
     if (u.error) {
-      info.textContent = u.error;
-      info.classList.add('err');
+      info.textContent = `Neueste Version unbekannt (${u.error}). „Aktualisieren“ startet die App trotzdem neu.`;
       return;
     }
     const neu = `„${u.latest.message}“ vom ${dateLong(u.latest.date)}`;
-    if (u.available) {
-      info.textContent = u.current
-        ? `Neue Version verfügbar: ${neu}.`
-        : `Installierte Version unbekannt (vor dem Update-Knopf installiert). Neueste Version: ${neu}.`;
-    } else {
-      info.textContent = `Du hast die neueste Version: ${neu}.`;
-    }
-    $('update-go').hidden = !u.available;
+    info.textContent = u.available ? `Neue Version verfügbar: ${neu}.` : `Du hast die neueste Version: ${neu}.`;
     $('update-badge').hidden = !u.available;
   } catch (e) {
-    if (force) { info.textContent = 'Server nicht erreichbar.'; info.classList.add('err'); }
+    info.textContent = 'Version konnte nicht geprüft werden.';
   }
 }
 
 async function doUpdate() {
-  if (!confirm('Neue Version herunterladen und den Monitor neu starten? Einstellungen und Messdaten bleiben erhalten.')) return;
   const btn = $('update-go'), info = $('update-info');
   btn.disabled = true;
-  btn.textContent = 'Wird aktualisiert …';
+  btn.textContent = 'Aktualisiere …';
   info.classList.remove('err');
+  info.textContent = 'Hole die neueste Version und starte neu …';
+  const token = localStorage.getItem('token');
+  const auth = token ? { Authorization: `Bearer ${token}` } : {};
   try {
-    const headers = { 'X-Monitor-Update': '1' };
-    const token = localStorage.getItem('token');
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const res = await fetch('api/update', { method: 'POST', headers });
+    const res = await fetch('api/update', { method: 'POST', headers: { 'X-Monitor-Update': '1', ...auth } });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    info.textContent = 'Installiert. Monitor startet neu …';
-    // warten, bis der neu gestartete Monitor wieder antwortet, dann neu laden
-    const until = Date.now() + 60000;
+    sessionStorage.setItem('update-msg', data.updated
+      ? `Neue Version installiert: „${data.installed.message}“. Alles neu erkannt.`
+      : data.warning
+        ? `Neu gestartet und alles neu erkannt. Hinweis: ${data.warning}`
+        : 'Neu gestartet und alles neu erkannt. Du hast schon die neueste Version.');
+    // warten, bis der neu gestartete Monitor wieder antwortet, dann Seite neu laden
     await new Promise((r) => setTimeout(r, 2500));
+    const until = Date.now() + 60000;
     while (Date.now() < until) {
       try {
-        const r = await fetch('api/status', { cache: 'no-store', headers: token ? { Authorization: `Bearer ${token}` } : {} });
-        if (r.ok) { location.reload(); return; }
+        const r = await fetch('api/status', { cache: 'no-store', headers: auth });
+        if (r.ok && !(await r.json()).starting) { location.reload(); return; }
       } catch (_) { /* startet noch */ }
       await new Promise((r) => setTimeout(r, 1500));
     }
-    info.textContent = 'Der Monitor antwortet nicht mehr. Prüfen mit: sudo systemctl status server-monitor';
-    info.classList.add('err');
+    sessionStorage.removeItem('update-msg');
+    throw new Error('Der Monitor antwortet nicht mehr. Prüfen mit: sudo systemctl status server-monitor');
   } catch (e) {
     info.textContent = e.message;
     info.classList.add('err');
     btn.disabled = false;
-    btn.textContent = 'Jetzt aktualisieren';
+    btn.textContent = 'Aktualisieren';
   }
 }
 
-$('update-check').addEventListener('click', () => checkUpdate(true));
 $('update-go').addEventListener('click', doUpdate);
 $('update-badge').addEventListener('click', () => $('update-card').scrollIntoView({ behavior: 'smooth' }));
 checkUpdate(false);
