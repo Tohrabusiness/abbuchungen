@@ -894,6 +894,30 @@ def gh_json(url):
         return json.load(r)
 
 
+def version_label(major, n):
+    """n-te Änderung im Monat: 0 -> "1.0", 1 -> "1.01", 9 -> "1.09", 10 -> "1.1", 11 -> "1.11"."""
+    if n == 0:
+        return f"{major}.0"
+    if n % 10 == 0:
+        return f"{major}.{n // 10}"
+    return f"{major}.{n:02d}"
+
+
+def assign_versions(hist):
+    """Versionsnummer je Änderung: Hauptnummer = Monat seit der allerersten Version (1, 2, 3 …),
+    dahinter jede Änderung in diesem Monat (1.0, 1.01 … 1.09, 1.1, 1.11 …). hist: neueste zuerst."""
+    first = None
+    count = {}
+    for h in reversed(hist):
+        d = datetime.fromisoformat(h["date"].replace("Z", "+00:00")).astimezone()
+        if first is None:
+            first = (d.year, d.month)
+        major = (d.year - first[0]) * 12 + (d.month - first[1]) + 1
+        n = count.get(major, 0)
+        count[major] = n + 1
+        h["version"] = version_label(major, n)
+
+
 class Updater:
     """Holt die neueste Version des Ordners aus GitHub und startet den Monitor neu.
     config.json, monitor.db und VERSION bleiben unberührt."""
@@ -906,29 +930,41 @@ class Updater:
     def current(self):
         return (read_file(VERSION_FILE) or "").split("\n")[0] or None
 
-    def latest(self, force=False):
+    def history(self, force=False):
+        """Alle Änderungen am Monitor-Ordner, neueste zuerst, jeweils mit Versionsnummer."""
         t, data = self.cache
         if data and not force and time.time() - t < 600:  # GitHub erlaubt ohne Anmeldung 60 Anfragen/Std
             return data
         c = self.cfg
-        url = (f"https://api.github.com/repos/{c['update_repo']}/commits"
-               f"?sha={urllib.request.quote(c['update_branch'], safe='')}&path={c['update_path']}&per_page=1")
-        commits = gh_json(url)
+        commits = []
+        for page in range(1, 11):
+            url = (f"https://api.github.com/repos/{c['update_repo']}/commits"
+                   f"?sha={urllib.request.quote(c['update_branch'], safe='')}&path={c['update_path']}"
+                   f"&per_page=100&page={page}")
+            batch = gh_json(url)
+            commits += batch
+            if len(batch) < 100:
+                break
         if not commits:
             raise RuntimeError("Keine Version auf GitHub gefunden")
-        top = commits[0]
-        data = {"sha": top["sha"], "message": top["commit"]["message"].split("\n")[0],
-                "date": top["commit"]["committer"]["date"]}
+        data = [{"sha": x["sha"], "message": x["commit"]["message"].split("\n")[0],
+                 "date": x["commit"]["committer"]["date"]} for x in commits]
+        assign_versions(data)
         self.cache = (time.time(), data)
         return data
+
+    def latest(self, force=False):
+        return self.history(force)[0]
 
     def status(self, force=False):
         cur = self.current()
         try:
-            lat = self.latest(force)
+            hist = self.history(force)
         except Exception as e:
             return {"current": cur, "error": f"GitHub nicht erreichbar: {e}"}
-        return {"current": cur, "latest": lat, "available": cur != lat["sha"]}
+        lat = hist[0]
+        installed = next((h for h in hist if h["sha"] == cur), None)
+        return {"current": cur, "installed": installed, "latest": lat, "available": cur != lat["sha"]}
 
     def install(self):
         if not self.lock.acquire(blocking=False):
@@ -963,7 +999,7 @@ class Updater:
                     os.rename(WEB, old)
                 shutil.copytree(os.path.join(src, "web"), WEB)
                 with open(VERSION_FILE, "w") as f:
-                    f.write(f"{lat['sha']}\n{lat['message']}\n{lat['date']}\n")
+                    f.write(f"{lat['sha']}\n{lat['message']}\n{lat['date']}\n{lat.get('version', '')}\n")
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
             return lat

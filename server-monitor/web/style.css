@@ -117,6 +117,10 @@ main {
 .muted { color: var(--muted); }
 .empty { color: var(--muted); font-size: 14px; padding: 24px 0; text-align: center; }
 #update-info.err { color: var(--bad); }
+.ver-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.ver-label { color: var(--muted); font-size: 13px; font-weight: 500; }
+.ver { font-size: 28px; font-weight: 600; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.ver-date { color: var(--muted); font-size: 13px; }
 
 /* ---------- Kacheln (Übersicht) ---------- */
 

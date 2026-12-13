@@ -531,25 +531,32 @@ function renderEnergy(list) {
 const dateLong = (iso) => new Date(iso).toLocaleString('de-DE', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 
 async function checkUpdate(force) {
-  const info = $('update-info');
-  const done = sessionStorage.getItem('update-msg');
-  if (done) {  // Meldung nach dem Neustart einmal anzeigen
-    sessionStorage.removeItem('update-msg');
-    info.textContent = done;
-    return;
-  }
+  const info = $('update-info'), ver = $('app-version');
+  const done = sessionStorage.getItem('update-msg');  // Meldung nach dem Neustart einmal anzeigen
+  sessionStorage.removeItem('update-msg');
   info.classList.remove('err');
   try {
     const u = await api(`api/update${force ? '?force=1' : ''}`);
     if (u.error) {
+      ver.textContent = '–';
       info.textContent = `Neueste Version unbekannt (${u.error}). „Aktualisieren“ startet die App trotzdem neu.`;
       return;
     }
-    const neu = `„${u.latest.message}“ vom ${dateLong(u.latest.date)}`;
-    info.textContent = u.available ? `Neue Version verfügbar: ${neu}.` : `Du hast die neueste Version: ${neu}.`;
+    const inst = u.installed;
+    ver.textContent = inst ? inst.version : 'unbekannt';
+    $('app-version-date').textContent = inst ? `vom ${dateLong(inst.date)}` : 'vor dem Versionszähler installiert';
+    const lines = [];
+    if (done) lines.push(done);
+    if (u.available) {
+      lines.push(`Neu: Version ${u.latest.version} – „${u.latest.message}“ vom ${dateLong(u.latest.date)}.`);
+    } else if (!done) {
+      lines.push(`Das ist die neueste Version: „${u.latest.message}“.`);
+    }
+    info.textContent = lines.join(' ');
     $('update-badge').hidden = !u.available;
+    $('update-badge').textContent = `Update ${u.latest.version}`;
   } catch (e) {
-    info.textContent = 'Version konnte nicht geprüft werden.';
+    info.textContent = done || 'Version konnte nicht geprüft werden.';
   }
 }
 
@@ -566,7 +573,7 @@ async function doUpdate() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     sessionStorage.setItem('update-msg', data.updated
-      ? `Neue Version installiert: „${data.installed.message}“. Alles neu erkannt.`
+      ? `Version ${data.installed.version} installiert und alles neu erkannt.`
       : data.warning
         ? `Neu gestartet und alles neu erkannt. Hinweis: ${data.warning}`
         : 'Neu gestartet und alles neu erkannt. Du hast schon die neueste Version.');
