@@ -88,6 +88,7 @@ h2 { font-size: 19px; font-weight: 600; letter-spacing: -.01em; margin: 0 0 12px
 .banner strong { color: var(--bad); }
 
 main { padding: 0 16px 40px; display: grid; gap: 14px; }
+main > *, .tiles > * { min-width: 0; }
 
 .card {
   background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow);
@@ -176,3 +177,31 @@ svg .marker { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
 .tag.measured { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, transparent); }
 .row.off .name, .row.off .val { opacity: .55; }
 .row.wrap .name { white-space: normal; }
+
+/* Sensoren wie HWMonitor */
+.hw details { border-top: 1px solid var(--border); }
+.hw details:first-child { border-top: 0; }
+.hw summary { list-style: none; cursor: pointer; padding: 12px 0; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.hw summary::-webkit-details-marker { display: none; }
+.hw summary::before { content: "›"; display: inline-block; width: 12px; color: var(--muted); font-weight: 700; transition: transform .15s; }
+.hw details[open] summary::before { transform: rotate(90deg); }
+.hw .hw-name { font-weight: 600; font-size: 16px; }
+.hw .hw-model { color: var(--muted); font-size: 13px; }
+.hw .hw-peak { margin-left: auto; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.hw table { width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+.hw th { text-align: right; color: var(--muted); font-weight: 500; font-size: 12px; padding: 0 0 4px 8px; }
+.hw th:first-child { text-align: left; padding-left: 0; }
+.hw td { padding: 5px 0 5px 8px; text-align: right; white-space: nowrap; border-top: 1px solid var(--border); }
+.hw td:first-child { text-align: left; padding-left: 20px; white-space: normal; }
+.hw td.cur { font-weight: 600; }
+.hw td.dim { color: var(--muted); }
+.hw tr.grp td { border-top: 0; padding: 10px 0 2px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.hw .warn { color: var(--warn); }
+.hw .bad { color: var(--bad); }
+.hw { overflow-x: auto; }
+.hw th:not(:first-child), .hw td:not(:first-child) { width: 1%; }
+@media (max-width: 520px) {
+  .hw table { font-size: 13px; }
+  .hw td:first-child { padding-left: 4px; }
+  .hw th, .hw td { padding-left: 6px; }
+}

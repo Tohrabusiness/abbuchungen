@@ -155,7 +155,7 @@ def gpus_nvidia():
         if len(p) < 9:
             continue
         res.append({
-            "name": p[1], "vendor": "NVIDIA",
+            "name": p[1], "vendor": "NVIDIA", "slot": f"nvidia{p[0]}",
             "util": num(p[2]),
             "mem_used": (num(p[3]) or 0) * 1024 * 1024,
             "mem_total": (num(p[4]) or 0) * 1024 * 1024,
@@ -250,7 +250,7 @@ def gpus_sysfs(skip_nvidia):
         elif vendor == "Intel" and busy is None:
             hint = "Intel-Grafik meldet keine Auslastung an das System."
         res.append({
-            "name": pci_name(slot, f"{vendor} GPU ({card})"), "vendor": vendor,
+            "name": pci_name(slot, f"{vendor} GPU ({card})"), "vendor": vendor, "slot": slot,
             "util": busy, "mem_used": used, "mem_total": total,
             "temp": temp, "power": power, "power_limit": None, "fan": fan_pct, "fan_rpm": fan,
             "hint": hint,
@@ -258,6 +258,148 @@ def gpus_sysfs(skip_nvidia):
     # Karten mit Messwerten zuerst (dedizierte Karte vor der Prozessorgrafik)
     res.sort(key=lambda g: (g["util"] is None and g["temp"] is None, g["vendor"] == "Intel"))
     return res
+
+
+# ---------------------------------------------------------------- Sensoren (wie HWMonitor)
+
+SENSOR_RE = re.compile(r"^(temp|in|fan|power)(\d+)_(input|average)$")
+KIND = {"temp": ("temp", "Temperaturen", "°C"), "in": ("volt", "Spannungen", "V"),
+        "fan": ("fan", "Lüfter", "U/min"), "power": ("power", "Leistung", "W")}
+GROUP_ORDER = ["temp", "power", "load", "clock", "volt", "fan"]
+GROUP_TITLE = {"temp": "Temperaturen", "power": "Leistung", "load": "Auslastung", "clock": "Takt",
+               "volt": "Spannungen", "fan": "Lüfter"}
+CHIP_DEFAULT = {"gigabyte_wmi": "Mainboard-Sensor", "acpitz": "ACPI-Zone", "coretemp": "Kern",
+                "nvme": "Sensor", "drivetemp": "Laufwerk"}
+
+
+def board_name():
+    v = (read_file("/sys/class/dmi/id/board_vendor") or "").replace(" Technology Co., Ltd.", "").replace(" Co., Ltd.", "")
+    return f"{v} {read_file('/sys/class/dmi/id/board_name') or ''}".strip()
+
+
+def classify(chip, dev):
+    """Ordnet einen hwmon-Chip einem Bauteil zu: (Schlüssel, Bauteil, Modell, Reihenfolge)."""
+    if chip in ("coretemp", "k10temp", "zenpower"):
+        return "cpu", "Prozessor", cpu_model(), 0
+    if chip.startswith(BOARD_CHIPS) or chip in ("gigabyte_wmi", "acpitz") or chip.startswith("pch_"):
+        return "board", "Mainboard", board_name(), 1
+    if chip.startswith(GPU_CHIPS):
+        slot = os.path.basename(dev or "")
+        return f"gpu:{slot}", "Grafikkarte", pci_name(slot, chip), 2
+    if chip == "nvme":
+        model = read_file(os.path.join(dev or "", "model")) or ""
+        return f"disk:{dev}", "SSD", model, 3
+    if chip == "drivetemp":
+        model = " ".join(filter(None, (read_file(os.path.join(dev or "", f)) for f in ("vendor", "model"))))
+        return f"disk:{dev}", "Festplatte", model, 3
+    if chip.startswith("iwlwifi") or "wifi" in chip:
+        return "wifi", "WLAN", "", 4
+    return f"other:{chip}", chip, "", 5
+
+
+def read_hwmon(names, base="/sys/class/hwmon"):
+    comps = {}
+    if not os.path.isdir(base):
+        return comps
+    gigabyte = "gigabyte" in (read_file("/sys/class/dmi/id/board_vendor") or "").lower()
+    for hw in sorted(os.listdir(base), key=lambda x: int(re.sub(r"\D", "", x) or 0)):
+        p = os.path.join(base, hw)
+        chip = read_file(os.path.join(p, "name")) or hw
+        try:
+            files = set(os.listdir(p))
+        except OSError:
+            continue
+        dev = os.path.realpath(os.path.join(p, "device")) if "device" in files else None
+        key, comp, model, order = classify(chip, dev)
+        c = comps.setdefault(key, {"id": key, "name": comp, "model": model, "order": order, "items": []})
+        def natural(x):
+            m = re.match(r"([a-z]+)(\d+)", x)
+            return (m.group(1), int(m.group(2)), x) if m else (x, 0, x)
+
+        for f in sorted(files, key=natural):
+            m = SENSOR_RE.match(f)
+            if not m:
+                continue
+            kind, n, typ = m.group(1), int(m.group(2)), m.group(3)
+            if kind == "power" and typ == "input" and f"power{n}_average" in files:
+                continue
+            raw = num(read_file(os.path.join(p, f)))
+            if raw is None:
+                continue
+            group, _, unit = KIND[kind]
+            if kind == "temp":
+                v = raw / 1000
+                if v <= -40 or v >= 127:  # unbelegter Fühler
+                    continue
+                default = f"{CHIP_DEFAULT.get(chip, 'Sensor')} {n}" if chip != "coretemp" else f"Sensor {n}"
+                if chip.startswith(("it87", "it86", "it88", "nct", "f71", "w83")):
+                    default = f"Systemsensor {n} (Board-Chip)"
+                if chip.startswith(GPU_CHIPS):
+                    default = "Grafikchip" if n == 1 else f"Sensor {n}"
+                if chip == "nvme" and n == 1:
+                    default = "Gesamt"
+                label = read_file(os.path.join(p, f"temp{n}_label"))
+                if label == "Composite":
+                    label = "Gesamt"
+                if label:
+                    label = re.sub(r"^Package id (\d+)", lambda m: "CPU-Paket" if m.group(1) == "0" else f"CPU-Paket {m.group(1)}", label)
+                    label = re.sub(r"^Core (\d+)", r"Kern \1", label).replace("Tctl", "CPU (Tctl)").replace("Tdie", "CPU (Tdie)")
+                label = label or default
+                if chip == "pch_cometlake" or chip.startswith("pch_"):
+                    label = "Chipsatz"
+            elif kind == "in":
+                v = raw / 1000
+                label = read_file(os.path.join(p, f"in{n}_label")) or f"Spannung IN{n}"
+            elif kind == "fan":
+                v = raw
+                label = fan_label(p, chip, n, "Mainboard" if key == "board" else "", names, gigabyte) or f"Lüfter {n}"
+            else:
+                v = raw / 1e6
+                label = read_file(os.path.join(p, f"power{n}_label")) or "Leistungsaufnahme"
+            c["items"].append({"key": f"{key}/{chip}/{f}", "group": group, "name": label, "value": round(v, 3), "unit": unit})
+    return comps
+
+
+def build_sensors(cfg, cpu_pct, freq, cpu_w, gpus, minmax):
+    comps = read_hwmon(cfg.get("fan_names") or {})
+    cpu = comps.setdefault("cpu", {"id": "cpu", "name": "Prozessor", "model": cpu_model(), "order": 0, "items": []})
+    if cpu_w is not None:
+        cpu["items"].append({"key": "cpu/power", "group": "power", "name": "Leistungsaufnahme (Paket)", "value": cpu_w, "unit": "W"})
+    cpu["items"].append({"key": "cpu/load", "group": "load", "name": "Auslastung", "value": cpu_pct, "unit": "%"})
+    if freq:
+        cpu["items"].append({"key": "cpu/clock", "group": "clock", "name": "Takt", "value": round(freq.current), "unit": "MHz"})
+    for g in gpus:
+        key = f"gpu:{g.get('slot')}"
+        c = comps.setdefault(key, {"id": key, "name": "Grafikkarte", "model": g["name"], "order": 2, "items": []})
+        c["model"] = g["name"]
+        have = {i["group"] for i in c["items"]}
+        if "temp" not in have and g.get("temp") is not None:
+            c["items"].append({"key": f"{key}/temp", "group": "temp", "name": "Grafikchip", "value": g["temp"], "unit": "°C"})
+        if "power" not in have and g.get("power") is not None:
+            c["items"].append({"key": f"{key}/power", "group": "power", "name": "Leistungsaufnahme", "value": g["power"], "unit": "W"})
+        if g.get("util") is not None:
+            c["items"].append({"key": f"{key}/load", "group": "load", "name": "Grafikchip", "value": g["util"], "unit": "%"})
+        if g.get("mem_total"):
+            c["items"].append({"key": f"{key}/vram", "group": "load", "name": "Grafikspeicher (VRAM)",
+                               "value": round(100 * g["mem_used"] / g["mem_total"], 1), "unit": "%"})
+        if g.get("fan") is not None:
+            c["items"].append({"key": f"{key}/fanpct", "group": "fan", "name": "Lüfterstufe", "value": g["fan"], "unit": "%"})
+    out = []
+    for c in sorted(comps.values(), key=lambda c: (c["order"], c["name"], c["model"])):
+        if not c["items"]:
+            continue
+        groups = []
+        for gk in GROUP_ORDER:
+            items = [i for i in c["items"] if i.get("group") == gk]
+            for i in items:  # Min/Max seit dem Start des Monitors (oder dem letzten Zurücksetzen)
+                mm = minmax.setdefault(i["key"], [i["value"], i["value"]])
+                mm[0], mm[1] = min(mm[0], i["value"]), max(mm[1], i["value"])
+                i["min"], i["max"] = mm
+                i.pop("group")
+            if items:
+                groups.append({"type": gk, "title": GROUP_TITLE[gk], "items": items})
+        out.append({"id": c["id"], "name": c["name"], "model": c["model"], "groups": groups})
+    return out
 
 
 # ---------------------------------------------------------------- Dienste
@@ -270,6 +412,15 @@ TEMP_CHIPS = {"coretemp": "CPU", "k10temp": "CPU", "zenpower": "CPU", "radeon": 
               "it8689": "Mainboard-Chip", "pch_cometlake": "Chipsatz"}
 GPU_CHIPS = ("radeon", "amdgpu", "nouveau", "i915", "xe")
 BOARD_CHIPS = ("it87", "it86", "it88", "nct6", "nct7", "f71", "w83", "asus", "gigabyte", "dell", "thinkpad", "applesmc")
+
+
+def fan_label(p, chip, n, group, names, gigabyte):
+    label = read_file(os.path.join(p, f"fan{n}_label"))
+    if group == "Mainboard":
+        label = names.get(f"{chip}/fan{n}") or names.get(f"fan{n}") or label
+        if not label and gigabyte and chip.startswith("it8"):
+            label = GIGABYTE_FANS.get(n)
+    return label
 
 
 def fans(base="/sys/class/hwmon", names=None):
@@ -295,10 +446,7 @@ def fans(base="/sys/class/hwmon", names=None):
             pwm = num(read_file(os.path.join(p, f"pwm{n}"))) if f"pwm{n}" in files else None
             if rpm is None and pwm is None:
                 continue
-            label = read_file(os.path.join(p, f"fan{n}_label")) if f"fan{n}_label" in files else None
-            label = (names.get(f"{chip}/fan{n}") or names.get(f"fan{n}") if group == "Mainboard" else None) or label
-            if not label and group == "Mainboard" and gigabyte and chip.startswith("it8"):
-                label = GIGABYTE_FANS.get(n)
+            label = fan_label(p, chip, n, group, names, gigabyte)
             res.append({"group": group, "chip": chip, "name": label or f"Lüfter {n}",
                         "rpm": rpm, "pct": round(pwm / 255 * 100) if pwm is not None else None})
     return res
@@ -360,6 +508,8 @@ class Collector:
         psutil.cpu_percent(interval=None)
         self.services = []
         self.services_at = 0
+        self.minmax = {}
+        self.minmax_since = time.time()
 
     def db_query(self, sql, args=()):
         with self.lock:
@@ -497,6 +647,8 @@ class Collector:
                       "estimated": estimated, "parts": parts,
                       "today_wh": self.energy_today(), "price": cfg.get("price_per_kwh") or 0},
             "temps": temps,
+            "sensors": build_sensors(cfg, cpu, freq, cpu_w, gpus, self.minmax),
+            "minmax_since": self.minmax_since,
             "fans": fans(names=cfg.get("fan_names")) + [{"group": "Grafikkarte", "chip": "nvidia", "name": g["name"], "rpm": None, "pct": g["fan"]}
                               for g in gpus if g["vendor"] == "NVIDIA" and g.get("fan") is not None],
             "services": self.services,
@@ -704,10 +856,16 @@ def make_handler(collector, cfg, updater):
 
         def do_POST(self):
             u = urlparse(self.path)
-            if u.path != "/api/update":
+            if u.path not in ("/api/update", "/api/minmax-reset"):
                 return self.send_json({"error": "nicht gefunden"}, 404)
             if not self.authorized():
                 return
+            if u.path == "/api/minmax-reset":
+                if self.headers.get("X-Monitor-Update") != "1":
+                    return self.send_json({"error": "Header fehlt"}, 400)
+                collector.minmax.clear()
+                collector.minmax_since = time.time()
+                return self.send_json({"ok": True})
             # Eigener Header: fremde Webseiten können so keinen Update-Klick auslösen
             if self.headers.get("X-Monitor-Update") != "1":
                 return self.send_json({"error": "Header fehlt"}, 400)

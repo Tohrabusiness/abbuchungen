@@ -9,6 +9,8 @@ Kleine Web-App (PWA) für einen Linux-Server: Läuft er? Wie viel Strom zieht er
 - **Grafikkarte**: Auslastung, VRAM, Temperatur, Stromaufnahme, Lüfter (NVIDIA über `nvidia-smi`, AMD über sysfs)
 - **Speicher**: Belegung je Laufwerk, Lese-/Schreibrate
 - **Netzwerk**: Upload/Download
+- **Sensoren (wie HWMonitor)**: jedes Bauteil (Prozessor, Mainboard, Grafikkarte, SSD …) mit allen Temperaturen, Spannungen, Lüftern, Leistung und Auslastung – jeweils Aktuell, Min und Max
+- **Lüfter**: alle Lüfter mit Live-Drehzahl
 - **Dienste**: systemd-Dienste und Docker-Container (läuft / läuft nicht)
 - **Verlauf**: 1 Std, 6 Std, 24 Std, 7 Tage. Lücken in den Linien zeigen, wann der Server aus war.
 
@@ -42,6 +44,14 @@ Nur ausprobieren ohne Installation: `python3 monitor.py` (braucht `psutil`).
 | `idle_watts` | ohne Steckdose: geschätzte Grundlast (Mainboard, Platten, Netzteil) in Watt |
 | `services` | systemd-Dienste, die überwacht werden, z. B. `["ssh", "nginx", "plexmediaserver"]` |
 | `docker` | Docker-Container anzeigen (`true`/`false`) |
+
+## Mainboard-Sensoren freischalten
+
+CPU- und Gehäuselüfter sowie Mainboard-Spannungen hängen an einem Sensor-Chip, für den Linux nicht immer automatisch einen Treiber lädt. Herausfinden: `sudo dnf install lm_sensors && sudo sensors-detect --auto`. Bei Gigabyte-Boards mit ITE-Chip (z. B. IT8689E):
+
+    echo it87 | sudo tee /etc/modules-load.d/it87.conf
+    echo "options it87 ignore_resource_conflict=1" | sudo tee /etc/modprobe.d/it87.conf
+    sudo modprobe it87 ignore_resource_conflict=1
 
 ## Stromverbrauch: woher kommen die Werte?
 

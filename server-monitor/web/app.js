@@ -167,8 +167,6 @@ function render(s) {
     `<div class="row"><span class="name">Lesen / Schreiben</span><span class="val">${rate(s.io.disk_read)} / ${rate(s.io.disk_write)}</span></div>`;
 
   // System
-  const temps = Object.entries(s.temps)
-    .map(([k, v]) => `<div><span>${esc(k)}</span><b>${fmt(v, 0)} °C</b></div>`).join('');
   $('system').innerHTML = `<div class="kv">
       <div><span>Prozessor</span><b>${esc(c.model || '–')}</b></div>
       <div><span>Kerne / Threads</span><b>${c.physical ?? '–'} / ${c.logical}</b></div>
@@ -177,10 +175,12 @@ function render(s) {
       <div><span>Swap</span><b>${m.swap_total ? `${bytes(m.swap_used)} / ${bytes(m.swap_total)}` : 'keiner'}</b></div>
       <div><span>Netz ↑ / ↓</span><b>${rate(s.io.net_up)} / ${rate(s.io.net_down)}</b></div>
       <div><span>System</span><b>${esc(s.host.os)}</b></div>
-      ${temps}
     </div>
     <div class="cores" title="Auslastung je CPU-Thread">${c.cores.map((v, i) =>
       `<div class="core" title="Thread ${i}: ${fmt(v, 0)} %"><i style="height:${v}%"></i><span>${fmt(v, 0)}</span></div>`).join('')}</div>`;
+
+  // Sensoren wie HWMonitor
+  renderSensors(s);
 
   // Dienste
   $('services-card').hidden = !s.services.length;
@@ -189,6 +189,55 @@ function render(s) {
       <span class="n">${esc(x.name)}<span class="tag">${x.kind === 'docker' ? 'Docker' : 'Dienst'}</span></span>
       <span class="s">${x.ok ? 'läuft' : 'läuft nicht'} · ${esc(x.state)}</span></div>`).join('');
 }
+
+/* ------------------------------------------------------------ Sensoren */
+
+const openParts = JSON.parse(localStorage.getItem('sensors-open') || '{}');
+const DIGITS = { '°C': 1, V: 2, 'U/min': 0, W: 1, '%': 0, MHz: 0 };
+
+function sensorVal(v, unit) {
+  return `${fmt(v, DIGITS[unit] ?? 1)} ${unit}`;
+}
+
+function tempClass(v) {
+  return v >= 90 ? 'bad' : v >= 80 ? 'warn' : '';
+}
+
+function renderSensors(s) {
+  const box = $('sensors');
+  const list = s.sensors || [];
+  if (!list.length) { box.innerHTML = '<div class="empty">Keine Sensoren gefunden.</div>'; return; }
+  box.className = 'hw';
+  box.innerHTML = list.map((c) => {
+    const temps = c.groups.find((g) => g.type === 'temp');
+    const peak = temps ? Math.max(...temps.items.map((i) => i.value)) : null;
+    const open = openParts[c.id] ?? true;
+    const rows = c.groups.map((g) => `<tr class="grp"><td colspan="4">${esc(g.title)}</td></tr>` +
+      g.items.map((i) => {
+        const cls = g.type === 'temp' ? tempClass(i.value) : '';
+        return `<tr><td>${esc(i.name)}</td>
+          <td class="cur ${cls}">${cls ? '⚠︎ ' : ''}${sensorVal(i.value, i.unit)}</td>
+          <td class="dim">${fmt(i.min, DIGITS[i.unit] ?? 1)}</td>
+          <td class="dim ${g.type === 'temp' ? tempClass(i.max) : ''}">${fmt(i.max, DIGITS[i.unit] ?? 1)}</td></tr>`;
+      }).join('')).join('');
+    return `<details data-id="${esc(c.id)}"${open ? ' open' : ''}>
+      <summary><span class="hw-name">${esc(c.name)}</span><span class="hw-model">${esc(c.model || '')}</span>
+        ${peak != null ? `<span class="hw-peak ${tempClass(peak)}">${fmt(peak, 0)} °C</span>` : ''}</summary>
+      <table><thead><tr><th>Sensor</th><th>Aktuell</th><th>Min</th><th>Max</th></tr></thead><tbody>${rows}</tbody></table>
+    </details>`;
+  }).join('');
+  box.querySelectorAll('details').forEach((d) => d.addEventListener('toggle', () => {
+    openParts[d.dataset.id] = d.open;
+    localStorage.setItem('sensors-open', JSON.stringify(openParts));
+  }));
+  $('minmax-since').textContent = `Min und Max seit ${dateTime(s.minmax_since)} Uhr. Ab 80 °C orange, ab 90 °C rot.`;
+}
+
+$('minmax-reset').addEventListener('click', async () => {
+  const token = localStorage.getItem('token');
+  await fetch('api/minmax-reset', { method: 'POST', headers: { 'X-Monitor-Update': '1', ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+  poll();
+});
 
 /* ------------------------------------------------------------ Diagramme */
 
