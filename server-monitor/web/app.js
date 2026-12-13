@@ -71,8 +71,17 @@ async function poll() {
     // Messwerte älter als 30 s: Monitor hängt, obwohl der Webserver antwortet
     const stale = Date.now() / 1000 - s.time > 30;
     setOnline(!stale, stale ? `Letzte Messung ${clock(s.time)} Uhr – Messung hängt` : '');
+    if (s.host.net && s.host.net.mac) localStorage.setItem('net', JSON.stringify(s.host.net));
+    const pend = JSON.parse(localStorage.getItem('power-pending') || 'null');
+    if (pend && pend.action === 'reboot' && s.host.boot * 1000 > pend.at - 60000) localStorage.removeItem('power-pending');
     render(s);
   } catch (e) {
+    const pend = JSON.parse(localStorage.getItem('power-pending') || 'null');
+    if (pend && Date.now() - pend.at < 3 * 3600 * 1000) {
+      return setOnline(false, pend.action === 'reboot'
+        ? `Neustart läuft seit ${new Date(pend.at).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr – die App meldet sich, sobald er wieder da ist.`
+        : `Heruntergefahren um ${new Date(pend.at).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr. Einschalten: oben rechts auf ⏻ tippen.`);
+    }
     setOnline(false, lastOk
       ? `Zuletzt erreichbar: ${new Date(lastOk).toLocaleTimeString('de-DE')} Uhr (vor ${duration((Date.now() - lastOk) / 1000)})`
       : 'Noch keine Verbindung seit dem Öffnen der App.');
@@ -641,6 +650,51 @@ $('update-badge').addEventListener('click', () => {
 });
 checkUpdate(false);
 setInterval(() => checkUpdate(false), 6 * 3600 * 1000);
+
+/* ------------------------------------------------------------ Ein/Aus */
+
+function renderPowerSheet() {
+  const online = $('status').dataset.state === 'ok';
+  const canControl = online && last && last.host.power_control;
+  $('power-state').textContent = online
+    ? `Läuft seit ${duration(last.host.uptime)}`
+    : 'Ist gerade nicht erreichbar.';
+  $('power-actions').querySelectorAll('button').forEach((b) => { b.disabled = !canControl; });
+  $('power-hint').textContent = !online ? 'Neu starten und Herunterfahren gehen nur, solange der PC läuft.'
+    : !last.host.power_control ? 'Aus Sicherheitsgründen erst nutzbar, wenn in der config.json ein Zugangsschlüssel (token) gesetzt ist.'
+      : 'Lüfter gehen vorher automatisch zurück auf Automatik.';
+
+  const net = (last && last.host.net) || JSON.parse(localStorage.getItem('net') || '{}');
+  const wolOff = net.wol === false;
+  $('power-wol').innerHTML = !net.mac ? '<p style="margin:0">Netzwerkkarte noch unbekannt. Einmal öffnen, während der PC läuft.</p>' : `
+    <p style="margin:0">Ist der PC aus, kann ihn ein anderes Gerät im selben Netz per <b>Wake-on-LAN</b> wecken. Ein Browser kann das nicht selbst, deshalb so:</p>
+    <div class="mac"><span>${esc(net.mac)}</span><button class="link" id="mac-copy">Kopieren</button></div>
+    <ol>
+      <li><b>Handy</b> im selben WLAN wie der PC: eine Wake-on-LAN-App (z. B. „Wake On Lan“ oder „Mocha WOL“) mit dieser MAC-Adresse${net.ip ? ` und IP ${esc(net.ip)}` : ''}.</li>
+      <li><b>FRITZ!Box</b>: fritz.box öffnen → Heimnetz → Netzwerk → den PC bearbeiten → „Computer starten“.</li>
+    </ol>
+    ${wolOff ? '<p class="hint" style="color:var(--warn)">Wake-on-LAN ist auf dem PC noch ausgeschaltet. Es muss einmal eingerichtet werden (BIOS und Linux).</p>' : ''}`;
+  const copy = $('mac-copy');
+  if (copy) copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(net.mac); copy.textContent = 'Kopiert'; } catch (_) { copy.textContent = 'Bitte von Hand kopieren'; }
+  });
+}
+
+$('power-btn').addEventListener('click', () => { renderPowerSheet(); $('power-dlg').showModal(); });
+$('power-close').addEventListener('click', () => $('power-dlg').close());
+$('power-dlg').addEventListener('click', (e) => { if (e.target === $('power-dlg')) $('power-dlg').close(); });
+$('power-actions').querySelectorAll('button').forEach((b) => b.addEventListener('click', async () => {
+  const reboot = b.dataset.action === 'reboot';
+  if (!confirm(reboot ? 'PC jetzt neu starten?' : 'PC jetzt herunterfahren? Danach ist er nur per Wake-on-LAN oder Einschaltknopf wieder an.')) return;
+  try {
+    await postJSON('api/power', { action: b.dataset.action });
+    localStorage.setItem('power-pending', JSON.stringify({ action: b.dataset.action, at: Date.now() }));
+    $('power-dlg').close();
+    $('power-hint').textContent = '';
+  } catch (e) {
+    $('power-hint').textContent = e.message;
+  }
+}));
 
 /* ------------------------------------------------------------ Start */
 

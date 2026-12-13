@@ -751,6 +751,7 @@ class Collector:
         self.minmax = {}
         self.minmax_since = time.time()
         self.procs = ProcWatcher()
+        self.net = network_info()
 
     def db_query(self, sql, args=()):
         with self.lock:
@@ -873,6 +874,8 @@ class Collector:
                 "boot": psutil.boot_time(),
                 "uptime": now - psutil.boot_time(),
                 "monitor_since": self.started,
+                "net": self.net,
+                "power_control": bool(cfg.get("token")),
             },
             "cpu": {
                 "percent": cpu, "cores": per_core,
@@ -1118,6 +1121,40 @@ class Updater:
             self.lock.release()
 
 
+def network_info():
+    """Netzwerkkarte der Standardroute: Name, MAC-Adresse, IP und Wake-on-LAN-Status."""
+    iface = None
+    for line in (read_file("/proc/net/route") or "").splitlines()[1:]:
+        p = line.split()
+        if len(p) > 2 and p[1] == "00000000":
+            iface = p[0]
+            break
+    if not iface:
+        return {}
+    mac = read_file(f"/sys/class/net/{iface}/address")
+    ip = None
+    for a in psutil.net_if_addrs().get(iface, []):
+        if a.family == socket.AF_INET:
+            ip = a.address
+    wol = None
+    if shutil.which("ethtool"):
+        for line in (run(["ethtool", iface]) or "").splitlines():
+            line = line.strip()
+            if line.startswith("Wake-on:"):
+                wol = "g" in line.split(":", 1)[1]
+    return {"iface": iface, "mac": mac, "ip": ip, "wol": wol}
+
+
+def power_action(action):
+    """Neu starten oder herunterfahren, kurz nachdem die Antwort an die App raus ist."""
+    def go():
+        time.sleep(1.5)
+        if FANCTL:
+            FANCTL.restore_all("PC wird " + ("neu gestartet" if action == "reboot" else "heruntergefahren"))
+        subprocess.Popen(["systemctl", action])
+    threading.Thread(target=go, daemon=True).start()
+
+
 def restart_soon():
     """Startet das Programm mit der neuen monitor.py neu (gleicher Prozess, gleicher Port)."""
     def go():
@@ -1161,10 +1198,24 @@ def make_handler(collector, cfg, updater):
 
         def do_POST(self):
             u = urlparse(self.path)
-            if u.path not in ("/api/update", "/api/minmax-reset", "/api/fan"):
+            if u.path not in ("/api/update", "/api/minmax-reset", "/api/fan", "/api/power"):
                 return self.send_json({"error": "nicht gefunden"}, 404)
             if not self.authorized():
                 return
+            if u.path == "/api/power":
+                if self.headers.get("X-Monitor-Update") != "1":
+                    return self.send_json({"error": "Header fehlt"}, 400)
+                if not cfg.get("token"):  # ohne Zugangsschlüssel könnte jeder im Netz den PC ausschalten
+                    return self.send_json({"error": "Erst einen Zugangsschlüssel (token) in der config.json setzen"}, 403)
+                try:
+                    length = min(int(self.headers.get("Content-Length") or 0), 1000)
+                    action = json.loads(self.rfile.read(length) or b"{}").get("action")
+                except ValueError:
+                    action = None
+                if action not in ("reboot", "poweroff"):
+                    return self.send_json({"error": "Unbekannte Aktion"}, 400)
+                self.send_json({"ok": True, "action": action})
+                return power_action(action)
             if u.path == "/api/fan":
                 if self.headers.get("X-Monitor-Update") != "1":
                     return self.send_json({"error": "Header fehlt"}, 400)

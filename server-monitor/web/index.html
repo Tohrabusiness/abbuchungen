@@ -19,6 +19,9 @@
     <div class="top-right">
       <button class="pill badge" id="update-badge" hidden>Update</button>
       <div class="pill" id="status" data-state="wait"><span class="dot"></span><span id="status-text">Verbinde</span></div>
+      <button class="pill icon" id="power-btn" aria-label="Neu starten, Herunterfahren, Einschalten">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v8"/><path d="M7.1 6.6a7.5 7.5 0 1 0 9.8 0"/></svg>
+      </button>
     </div>
   </header>
 
@@ -146,6 +149,22 @@
       <span>Lüfter</span>
     </button>
   </nav>
+
+  <dialog class="sheet" id="power-dlg" aria-labelledby="power-title">
+    <h2 id="power-title">PC</h2>
+    <p class="sheet-sub" id="power-state"></p>
+
+    <div class="sheet-group" id="power-actions">
+      <button class="sheet-btn" data-action="reboot">Neu starten</button>
+      <button class="sheet-btn danger" data-action="poweroff">Herunterfahren</button>
+    </div>
+    <p class="hint" id="power-hint"></p>
+
+    <h3 class="sheet-h">Einschalten</h3>
+    <div class="sheet-card" id="power-wol"></div>
+
+    <button class="sheet-btn cancel" id="power-close">Schließen</button>
+  </dialog>
 
   <div class="tip" id="tip" hidden></div>
   <script src="app.js"></script>

@@ -73,3 +73,21 @@ Der Tagesverbrauch wird aus den Messwerten aufsummiert und in `monitor.db` gespe
 ## Sicherheit
 
 Der Monitor ist fürs Heimnetz gedacht. Nicht direkt ins Internet freigeben. Für den Zugriff von unterwegs am einfachsten ein VPN wie Tailscale oder WireGuard nutzen und zusätzlich einen `token` setzen.
+
+## Neu starten, Herunterfahren, Einschalten
+
+Oben rechts neben „Online“ sitzt der Knopf ⏻.
+
+- **Neu starten / Herunterfahren** gehen nur, wenn in der `config.json` ein `token` gesetzt ist. Sonst könnte jeder im Netz den PC ausschalten. Vorher gehen die Lüfter zurück auf Automatik.
+- **Einschalten**: Ist der PC aus, läuft auch die App nicht. Er wird dann per **Wake-on-LAN** geweckt, von einer WoL-App auf dem Handy (im selben Netz) oder über die FRITZ!Box (Heimnetz → Netzwerk → Gerät → „Computer starten“). Die MAC-Adresse zeigt das Menü an.
+
+Wake-on-LAN einmal einrichten:
+
+1. BIOS (Gigabyte: Entf beim Start): „Wake on LAN“ bzw. „Resume by PCI-E Device“ **an**, „ErP“ **aus**.
+2. Linux:
+
+   ```bash
+   CON=$(nmcli -t -f NAME,DEVICE c show --active | grep ':eno1$' | cut -d: -f1)
+   sudo nmcli c modify "$CON" 802-3-ethernet.wake-on-lan magic
+   sudo nmcli c up "$CON"
+   ```
