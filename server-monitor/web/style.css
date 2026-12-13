@@ -205,6 +205,13 @@ svg .marker { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
 .core i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--accent); opacity: .85; }
 .core span { position: absolute; inset: 0; display: grid; place-items: center; font-size: 10px; font-weight: 600; color: var(--text); }
 
+/* ---------- Programme ---------- */
+
+.seg.small button { padding: 3px 12px; font-size: 12px; }
+.sec-row .seg { align-self: center; }
+.link.more { display: block; margin: 10px auto 0; font-size: 14px; }
+.proc .name small { color: var(--muted); font-size: 12px; margin-left: 4px; }
+
 /* ---------- Dienste ---------- */
 
 .svc { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-top: .5px solid var(--border); }
@@ -214,6 +221,7 @@ svg .marker { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
 .svc.bad .ico { background: var(--bad); }
 .svc .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .svc .s { color: var(--muted); font-size: 13px; text-align: right; }
+.svc .unit-name { display: block; color: var(--muted); font-size: 12px; }
 
 /* ---------- Sensoren wie HWMonitor ---------- */
 

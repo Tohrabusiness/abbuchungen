@@ -187,6 +187,9 @@ function render(s) {
     <div class="cores" title="Auslastung je CPU-Thread">${c.cores.map((v, i) =>
       `<div class="core" title="Thread ${i}: ${fmt(v, 0)} %"><i style="height:${v}%"></i><span>${fmt(v, 0)}</span></div>`).join('')}</div>`;
 
+  // Programme
+  renderProcs(s);
+
   // Sensoren wie HWMonitor
   renderSensors(s);
   renderFanCtl(s);
@@ -196,9 +199,40 @@ function render(s) {
   $('services').hidden = !s.services.length;
   $('services').innerHTML = s.services.map((x) => `<div class="svc ${x.ok ? 'ok' : 'bad'}">
       <span class="ico" aria-hidden="true">${x.ok ? '✓' : '!'}</span>
-      <span class="n">${esc(x.name)}<span class="tag">${x.kind === 'docker' ? 'Docker' : 'Dienst'}</span></span>
+      <span class="n">${esc(x.desc || x.name)}<span class="tag">${x.kind === 'docker' ? 'Docker' : 'Dienst'}</span>
+        ${x.desc ? `<span class="unit-name">${esc(x.name)}</span>` : ''}</span>
       <span class="s">${x.ok ? 'läuft' : 'läuft nicht'} · ${esc(x.state)}</span></div>`).join('');
 }
+
+/* ------------------------------------------------------------ Programme */
+
+let procSort = localStorage.getItem('proc-sort') || 'cpu';
+let procMore = false;
+
+function renderProcs(s) {
+  const list = [...(s.procs || [])].sort((a, b) => (procSort === 'cpu' ? b.cpu - a.cpu || b.mem - a.mem : b.mem - a.mem));
+  const shown = list.slice(0, procMore ? 20 : 6);
+  const total = s.memory.total || 1;
+  $('procs').innerHTML = shown.map((g) => {
+    const pct = procSort === 'cpu' ? g.cpu : (100 * g.mem) / total;
+    return `<div class="row proc"><span class="name">${esc(g.name)}${g.count > 1 ? `<small>×${g.count}</small>` : ''}${g.kind !== 'Programm' ? `<span class="tag">${esc(g.kind)}</span>` : ''}</span>
+      <span class="val">${fmt(g.cpu, g.cpu < 10 ? 1 : 0)} % · ${bytes(g.mem)}</span>
+      <div class="meter ${procSort === 'cpu' ? level(g.cpu) : ''}"><i style="width:${Math.min(pct, 100)}%"></i></div></div>`;
+  }).join('') || '<div class="empty">Keine Daten</div>';
+  $('procs-more').hidden = list.length <= 6;
+  $('procs-more').textContent = procMore ? 'Weniger anzeigen' : 'Mehr anzeigen';
+}
+
+document.querySelectorAll('#proc-sort button').forEach((b) => {
+  b.classList.toggle('on', b.dataset.k === procSort);
+  b.addEventListener('click', () => {
+    procSort = b.dataset.k;
+    localStorage.setItem('proc-sort', procSort);
+    document.querySelectorAll('#proc-sort button').forEach((x) => x.classList.toggle('on', x === b));
+    if (last) renderProcs(last);
+  });
+});
+$('procs-more').addEventListener('click', () => { procMore = !procMore; if (last) renderProcs(last); });
 
 /* ------------------------------------------------------------ Sensoren */
 

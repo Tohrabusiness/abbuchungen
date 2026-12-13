@@ -552,6 +552,93 @@ class FanControl:
 FANCTL = None
 
 
+# ---------------------------------------------------------------- Programme
+
+_unit_desc = {}
+
+
+def unit_description(unit):
+    """Klartext-Name eines systemd-Dienstes, z. B. "OH/WW Pruefung"."""
+    if unit not in _unit_desc:
+        out = run(["systemctl", "show", "-p", "Description", "--value", unit]) if shutil.which("systemctl") else None
+        _unit_desc[unit] = (out or "").strip()
+    return _unit_desc[unit]
+
+
+FRIENDLY = {"obs": "OBS Studio", "firefox": "Firefox", "chrome": "Google Chrome", "chromium": "Chromium",
+            "code": "VS Code", "gnome-shell": "GNOME-Oberfläche", "Xwayland": "Xwayland", "nautilus": "Dateien",
+            "python3": "Python", "node": "Node.js", "java": "Java", "mariadbd": "MariaDB", "mysqld": "MySQL",
+            "httpd": "Apache", "php-fpm": "PHP", "dockerd": "Docker", "containerd": "Docker (containerd)",
+            "ptyxis": "Terminal", "gnome-terminal-server": "Terminal", "Discord": "Discord", "spotify": "Spotify",
+            "thunderbird": "Thunderbird", "telegram-desktop": "Telegram", "kworker": "Linux-Kernel"}
+
+
+class ProcWatcher:
+    """Was verbraucht gerade CPU und RAM? Fasst Prozesse nach Dienst, Container oder Programm zusammen."""
+
+    def __init__(self):
+        self.groups = {}       # pid -> (Schlüssel, Name, Art)
+        self.docker_names = {}
+        self.docker_at = 0
+        self.ncpu = psutil.cpu_count() or 1
+
+    def docker_name(self, cid):
+        if time.time() - self.docker_at > 60 and shutil.which("docker"):
+            out = run(["docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"]) or ""
+            self.docker_names = dict(l.split(" ", 1) for l in out.splitlines() if " " in l)
+            self.docker_at = time.time()
+        return self.docker_names.get(cid)
+
+    def group_of(self, pid, name):
+        cg = read_file(f"/proc/{pid}/cgroup") or ""
+        path = cg.splitlines()[-1].split("::", 1)[-1] if cg else ""
+        parts = path.split("/")
+        if "system.slice" in parts:
+            for part in parts:
+                if part.startswith("docker-") and part.endswith(".scope"):
+                    cid = part[7:-6]
+                    return f"docker:{cid}", self.docker_name(cid) or f"Container {cid[:12]}", "Docker"
+            for part in parts:
+                if part == "server-monitor.service":
+                    return "svc:server-monitor", "Server-Monitor (diese App)", "Dienst"
+                if part.endswith(".service"):
+                    unit = part[:-8]
+                    return f"svc:{unit}", unit_description(unit) or unit, "Dienst"
+        base = name.split("/")[0]
+        if base.startswith("kworker"):
+            base = "kworker"
+        return f"p:{base}", FRIENDLY.get(base, base), "Programm"
+
+    def top(self, limit=25):
+        agg = {}
+        seen = set()
+        for p in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
+            info = p.info
+            pid = info["pid"]
+            seen.add(pid)
+            mem = info["memory_info"].rss if info.get("memory_info") else 0
+            cpu = info.get("cpu_percent") or 0
+            if not mem and not cpu:
+                continue
+            if pid not in self.groups:
+                self.groups[pid] = self.group_of(pid, info.get("name") or "?")
+            key, label, kind = self.groups[pid]
+            g = agg.setdefault(key, {"name": label, "kind": kind, "cpu": 0.0, "mem": 0, "count": 0})
+            g["cpu"] += cpu / self.ncpu
+            g["mem"] += mem
+            g["count"] += 1
+        for pid in list(self.groups):  # beendete Prozesse vergessen
+            if pid not in seen:
+                del self.groups[pid]
+        items = list(agg.values())
+        for g in items:
+            g["cpu"] = round(g["cpu"], 1)
+        by_cpu = sorted(items, key=lambda g: -g["cpu"])[:limit]
+        by_mem = sorted(items, key=lambda g: -g["mem"])[:limit]
+        out = {id(g): g for g in by_cpu + by_mem}
+        return list(out.values())
+
+
 # ---------------------------------------------------------------- Dienste
 
 # Gigabyte verdrahtet die ITE-Lüfteranschlüsse immer gleich
@@ -630,7 +717,8 @@ def services_status(names, docker):
             state = unit_state(n)
         if state is None:
             state = "nicht installiert"
-        res.append({"name": n, "kind": "systemd", "ok": state == "active", "state": state})
+        res.append({"name": n, "kind": "systemd", "ok": state == "active", "state": state,
+                    "desc": unit_description(n) if state != "nicht installiert" else ""})
     if docker and shutil.which("docker"):
         out = run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
         for line in (out or "").strip().splitlines():
@@ -662,6 +750,7 @@ class Collector:
         self.services_at = 0
         self.minmax = {}
         self.minmax_since = time.time()
+        self.procs = ProcWatcher()
 
     def db_query(self, sql, args=()):
         with self.lock:
@@ -808,6 +897,7 @@ class Collector:
             "fans": fans(names=cfg.get("fan_names")) + [{"group": "Grafikkarte", "chip": "nvidia", "name": g["name"], "rpm": None, "pct": g["fan"]}
                               for g in gpus if g["vendor"] == "NVIDIA" and g.get("fan") is not None],
             "services": self.services,
+            "procs": self.procs.top(),
         }
         with self.lock:
             self.snapshot = snap
