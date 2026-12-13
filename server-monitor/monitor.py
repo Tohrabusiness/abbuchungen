@@ -13,6 +13,8 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import urllib.request
@@ -37,6 +39,10 @@ DEFAULTS = {
     "idle_watts": 0,          # ohne Steckdose: Grundlast (Board, Platten, Netzteil) zur Schätzung addieren
     "services": [],           # systemd-Dienste, z. B. ["ssh", "docker", "nginx"]
     "docker": True,           # Docker-Container anzeigen, falls Docker installiert ist
+    # Woher der Update-Knopf neue Versionen holt (öffentliches GitHub-Repo)
+    "update_repo": "Tohrabusiness/abbuchungen",
+    "update_branch": "claude/brave-franklin-jqm8xn",
+    "update_path": "server-monitor",
 }
 
 
@@ -450,9 +456,108 @@ def cpu_model():
     return _cpu_model
 
 
+# ---------------------------------------------------------------- Update
+
+VERSION_FILE = os.path.join(BASE, "VERSION")
+UPDATE_FILES = ["monitor.py", "install.sh", "server-monitor.service", "config.example.json", "README.md"]
+
+
+def gh_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "server-monitor", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+class Updater:
+    """Holt die neueste Version des Ordners aus GitHub und startet den Monitor neu.
+    config.json, monitor.db und VERSION bleiben unberührt."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.cache = (0, None)
+
+    def current(self):
+        return (read_file(VERSION_FILE) or "").split("\n")[0] or None
+
+    def latest(self, force=False):
+        t, data = self.cache
+        if data and not force and time.time() - t < 600:  # GitHub erlaubt ohne Anmeldung 60 Anfragen/Std
+            return data
+        c = self.cfg
+        url = (f"https://api.github.com/repos/{c['update_repo']}/commits"
+               f"?sha={urllib.request.quote(c['update_branch'], safe='')}&path={c['update_path']}&per_page=1")
+        commits = gh_json(url)
+        if not commits:
+            raise RuntimeError("Keine Version auf GitHub gefunden")
+        top = commits[0]
+        data = {"sha": top["sha"], "message": top["commit"]["message"].split("\n")[0],
+                "date": top["commit"]["committer"]["date"]}
+        self.cache = (time.time(), data)
+        return data
+
+    def status(self, force=False):
+        cur = self.current()
+        try:
+            lat = self.latest(force)
+        except Exception as e:
+            return {"current": cur, "error": f"GitHub nicht erreichbar: {e}"}
+        return {"current": cur, "latest": lat, "available": cur != lat["sha"]}
+
+    def install(self):
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError("Update läuft bereits")
+        try:
+            lat = self.latest(force=True)
+            url = f"https://codeload.github.com/{self.cfg['update_repo']}/tar.gz/{lat['sha']}"
+            tmp = tempfile.mkdtemp(prefix=".update-", dir=BASE)
+            try:
+                archive = os.path.join(tmp, "src.tar.gz")
+                req = urllib.request.Request(url, headers={"User-Agent": "server-monitor"})
+                with urllib.request.urlopen(req, timeout=60) as r, open(archive, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                with tarfile.open(archive) as tar:
+                    top = tar.getnames()[0].split("/")[0]
+                    prefix = f"{top}/{self.cfg['update_path'].strip('/')}/"
+                    members = [m for m in tar.getmembers() if m.name.startswith(prefix)]
+                    tar.extractall(tmp, members=members, filter="data")
+                src = os.path.join(tmp, prefix)
+                new_main = os.path.join(src, "monitor.py")
+                with open(new_main, encoding="utf-8") as f:
+                    compile(f.read(), new_main, "exec")  # kaputte Version gar nicht erst einspielen
+                if not os.path.isfile(os.path.join(src, "web", "index.html")):
+                    raise RuntimeError("Download unvollständig (web/index.html fehlt)")
+                for name in UPDATE_FILES:
+                    p = os.path.join(src, name)
+                    if os.path.isfile(p):
+                        shutil.copy2(p, os.path.join(BASE, name + ".new"))
+                        os.replace(os.path.join(BASE, name + ".new"), os.path.join(BASE, name))
+                old = os.path.join(tmp, "web-alt")
+                if os.path.isdir(WEB):
+                    os.rename(WEB, old)
+                shutil.copytree(os.path.join(src, "web"), WEB)
+                with open(VERSION_FILE, "w") as f:
+                    f.write(f"{lat['sha']}\n{lat['message']}\n{lat['date']}\n")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            return lat
+        finally:
+            self.lock.release()
+
+
+def restart_soon():
+    """Startet das Programm mit der neuen monitor.py neu (gleicher Prozess, gleicher Port)."""
+    def go():
+        time.sleep(1)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    threading.Thread(target=go, daemon=True).start()
+
+
 # ---------------------------------------------------------------- HTTP
 
-def make_handler(collector, cfg):
+def make_handler(collector, cfg, updater):
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=WEB, **kw)
@@ -469,17 +574,42 @@ def make_handler(collector, cfg):
             self.end_headers()
             self.wfile.write(body)
 
+        def authorized(self):
+            token = cfg.get("token")
+            if not token:
+                return True
+            given = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            if given == token:
+                return True
+            self.send_json({"error": "Zugriffsschlüssel fehlt oder falsch"}, 401)
+            return False
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            if u.path != "/api/update":
+                return self.send_json({"error": "nicht gefunden"}, 404)
+            if not self.authorized():
+                return
+            # Eigener Header: fremde Webseiten können so keinen Update-Klick auslösen
+            if self.headers.get("X-Monitor-Update") != "1":
+                return self.send_json({"error": "Header fehlt"}, 400)
+            try:
+                lat = updater.install()
+            except Exception as e:
+                return self.send_json({"error": f"Update fehlgeschlagen: {e}"}, 500)
+            self.send_json({"ok": True, "installed": lat})
+            restart_soon()
+
         def do_GET(self):
             u = urlparse(self.path)
             if not u.path.startswith("/api/"):
                 return super().do_GET()
             q = parse_qs(u.query)
-            token = cfg.get("token")
-            if token:
-                given = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-                if given != token:
-                    return self.send_json({"error": "Zugriffsschlüssel fehlt oder falsch"}, 401)
+            if not self.authorized():
+                return
             try:
+                if u.path == "/api/update":
+                    return self.send_json(updater.status(force="force" in q))
                 if u.path == "/api/status":
                     with collector.lock:
                         snap = collector.snapshot
@@ -502,7 +632,7 @@ def main():
     cfg = load_config(cfg_path)
     collector = Collector(cfg)
     threading.Thread(target=collector.loop, daemon=True).start()
-    server = ThreadingHTTPServer((cfg["bind"], cfg["port"]), make_handler(collector, cfg))
+    server = ThreadingHTTPServer((cfg["bind"], cfg["port"]), make_handler(collector, cfg, Updater(cfg)))
     print(f"Server-Monitor läuft auf http://{cfg['bind']}:{cfg['port']}  (Config: {cfg_path})")
     if not collector.rapl.zones:
         print("Hinweis: keine RAPL-Werte lesbar (CPU-Strom). Als root starten oder Steckdose konfigurieren.")

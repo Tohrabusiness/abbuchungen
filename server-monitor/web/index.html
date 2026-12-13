@@ -19,7 +19,10 @@
       <h1 id="host">Server</h1>
       <p class="sub" id="hostinfo">verbinde …</p>
     </div>
+    <div class="top-right">
+    <button class="pill badge" id="update-badge" hidden>⬆︎ Update</button>
     <div class="pill" id="status" data-state="wait"><span class="dot"></span><span id="status-text">Verbinde</span></div>
+    </div>
   </header>
 
   <div class="banner" id="offline" hidden>
@@ -68,6 +71,15 @@
     <section class="card" id="services-card">
       <h2>Dienste</h2>
       <div id="services"></div>
+    </section>
+
+    <section class="card" id="update-card">
+      <div class="card-head">
+        <h2>App-Version</h2>
+        <button class="btn" id="update-check">Nach Updates suchen</button>
+      </div>
+      <p class="muted" id="update-info">Prüfe …</p>
+      <button class="btn primary" id="update-go" hidden>Jetzt aktualisieren</button>
     </section>
   </main>
 

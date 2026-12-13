@@ -63,6 +63,18 @@ h2 { font-size: 19px; font-weight: 600; letter-spacing: -.01em; margin: 0 0 12px
   padding: 7px 14px; border-radius: 999px; font-weight: 600; font-size: 14px;
   background: var(--surface); box-shadow: var(--shadow);
 }
+.top-right { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.badge { border: 0; font-family: var(--font); color: var(--on-accent, #fff); background: var(--accent); cursor: pointer; }
+
+.btn {
+  border: 0; border-radius: 999px; padding: 8px 16px; cursor: pointer;
+  font: 600 14px var(--font); background: var(--surface-2); color: var(--accent);
+}
+.btn.primary { background: var(--accent); color: #fff; margin-top: 4px; }
+.btn:disabled { opacity: .55; cursor: default; }
+#update-info { margin: 0 0 8px; }
+#update-info.err { color: var(--bad); }
+
 .pill .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
 .pill[data-state="ok"] .dot { background: var(--good); box-shadow: 0 0 0 4px color-mix(in srgb, var(--good) 25%, transparent); }
 .pill[data-state="bad"] .dot { background: var(--bad); }

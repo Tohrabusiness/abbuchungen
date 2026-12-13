@@ -343,6 +343,76 @@ function renderEnergy(list) {
   });
 }
 
+/* ------------------------------------------------------------ Update */
+
+const dateLong = (iso) => new Date(iso).toLocaleString('de-DE', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+
+async function checkUpdate(force) {
+  const info = $('update-info');
+  info.classList.remove('err');
+  if (force) info.textContent = 'Frage GitHub …';
+  try {
+    const u = await api(`api/update${force ? '?force=1' : ''}`);
+    if (u.error) {
+      info.textContent = u.error;
+      info.classList.add('err');
+      return;
+    }
+    const neu = `„${u.latest.message}“ vom ${dateLong(u.latest.date)}`;
+    if (u.available) {
+      info.textContent = u.current
+        ? `Neue Version verfügbar: ${neu}.`
+        : `Installierte Version unbekannt (vor dem Update-Knopf installiert). Neueste Version: ${neu}.`;
+    } else {
+      info.textContent = `Du hast die neueste Version: ${neu}.`;
+    }
+    $('update-go').hidden = !u.available;
+    $('update-badge').hidden = !u.available;
+  } catch (e) {
+    if (force) { info.textContent = 'Server nicht erreichbar.'; info.classList.add('err'); }
+  }
+}
+
+async function doUpdate() {
+  if (!confirm('Neue Version herunterladen und den Monitor neu starten? Einstellungen und Messdaten bleiben erhalten.')) return;
+  const btn = $('update-go'), info = $('update-info');
+  btn.disabled = true;
+  btn.textContent = 'Wird aktualisiert …';
+  info.classList.remove('err');
+  try {
+    const headers = { 'X-Monitor-Update': '1' };
+    const token = localStorage.getItem('token');
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('api/update', { method: 'POST', headers });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    info.textContent = 'Installiert. Monitor startet neu …';
+    // warten, bis der neu gestartete Monitor wieder antwortet, dann neu laden
+    const until = Date.now() + 60000;
+    await new Promise((r) => setTimeout(r, 2500));
+    while (Date.now() < until) {
+      try {
+        const r = await fetch('api/status', { cache: 'no-store', headers: token ? { Authorization: `Bearer ${token}` } : {} });
+        if (r.ok) { location.reload(); return; }
+      } catch (_) { /* startet noch */ }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    info.textContent = 'Der Monitor antwortet nicht mehr. Prüfen mit: sudo systemctl status server-monitor';
+    info.classList.add('err');
+  } catch (e) {
+    info.textContent = e.message;
+    info.classList.add('err');
+    btn.disabled = false;
+    btn.textContent = 'Jetzt aktualisieren';
+  }
+}
+
+$('update-check').addEventListener('click', () => checkUpdate(true));
+$('update-go').addEventListener('click', doUpdate);
+$('update-badge').addEventListener('click', () => $('update-card').scrollIntoView({ behavior: 'smooth' }));
+checkUpdate(false);
+setInterval(() => checkUpdate(false), 6 * 3600 * 1000);
+
 /* ------------------------------------------------------------ Start */
 
 document.querySelectorAll('#range button').forEach((b) => {
