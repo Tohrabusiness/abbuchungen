@@ -167,7 +167,7 @@ function render(s) {
     `<div class="row"><span class="name">Lesen / Schreiben</span><span class="val">${rate(s.io.disk_read)} / ${rate(s.io.disk_write)}</span></div>`;
 
   // System
-  const temps = Object.entries(s.temps).slice(0, 8)
+  const temps = Object.entries(s.temps)
     .map(([k, v]) => `<div><span>${esc(k)}</span><b>${fmt(v, 0)} °C</b></div>`).join('');
   $('system').innerHTML = `<div class="kv">
       <div><span>Prozessor</span><b>${esc(c.model || '–')}</b></div>

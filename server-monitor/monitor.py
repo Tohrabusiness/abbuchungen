@@ -42,6 +42,7 @@ DEFAULTS = {
     "gpu_watts": None,        # Grafikkarte ohne eigene Strommessung: {"idle": 27, "max": 151}; None = 20 / 150
     "psu_efficiency": 0.85,   # Wirkungsgrad des Netzteils (Verluste kommen obendrauf)
     "services": [],           # systemd-Dienste, z. B. ["ssh", "docker", "nginx"]
+    "fan_names": {},          # eigene Lüfternamen, z. B. {"fan2": "Gehäuse hinten"}
     "docker": True,           # Docker-Container anzeigen, falls Docker installiert ist
     # Woher der Update-Knopf neue Versionen holt (öffentliches GitHub-Repo)
     "update_repo": "Tohrabusiness/abbuchungen",
@@ -261,13 +262,22 @@ def gpus_sysfs(skip_nvidia):
 
 # ---------------------------------------------------------------- Dienste
 
+# Gigabyte verdrahtet die ITE-Lüfteranschlüsse immer gleich
+GIGABYTE_FANS = {1: "CPU-Lüfter (CPU_FAN)", 2: "Gehäuselüfter (SYS_FAN1)", 3: "Gehäuselüfter 2 (SYS_FAN2)",
+                 4: "Gehäuselüfter 3 (SYS_FAN3)", 5: "CPU-Lüfter 2 (CPU_OPT)"}
+TEMP_CHIPS = {"coretemp": "CPU", "k10temp": "CPU", "zenpower": "CPU", "radeon": "Grafikkarte",
+              "amdgpu": "Grafikkarte", "nvme": "SSD", "acpitz": "ACPI", "gigabyte_wmi": "Mainboard",
+              "it8689": "Mainboard-Chip", "pch_cometlake": "Chipsatz"}
 GPU_CHIPS = ("radeon", "amdgpu", "nouveau", "i915", "xe")
 BOARD_CHIPS = ("it87", "it86", "it88", "nct6", "nct7", "f71", "w83", "asus", "gigabyte", "dell", "thinkpad", "applesmc")
 
 
-def fans(base="/sys/class/hwmon"):
-    """Alle Lüfter aus /sys/class/hwmon: Drehzahl (U/min) und, falls vorhanden, Steuerstufe (PWM in %)."""
+def fans(base="/sys/class/hwmon", names=None):
+    """Alle Lüfter aus /sys/class/hwmon: Drehzahl (U/min) und, falls vorhanden, Steuerstufe (PWM in %).
+    names: eigene Namen aus der Config, z. B. {"fan2": "Gehäuse hinten"} oder {"it8689/fan2": "…"}."""
     res = []
+    names = names or {}
+    gigabyte = "gigabyte" in (read_file("/sys/class/dmi/id/board_vendor") or "").lower()
     if not os.path.isdir(base):
         return res
     for hw in sorted(os.listdir(base), key=lambda x: int(re.sub(r"\D", "", x) or 0)):
@@ -286,6 +296,9 @@ def fans(base="/sys/class/hwmon"):
             if rpm is None and pwm is None:
                 continue
             label = read_file(os.path.join(p, f"fan{n}_label")) if f"fan{n}_label" in files else None
+            label = (names.get(f"{chip}/fan{n}") or names.get(f"fan{n}") if group == "Mainboard" else None) or label
+            if not label and group == "Mainboard" and gigabyte and chip.startswith("it8"):
+                label = GIGABYTE_FANS.get(n)
             res.append({"group": group, "chip": chip, "name": label or f"Lüfter {n}",
                         "rpm": rpm, "pct": round(pwm / 255 * 100) if pwm is not None else None})
     return res
@@ -374,14 +387,16 @@ class Collector:
         temps = {}
         try:
             for chip, entries in (psutil.sensors_temperatures() or {}).items():
-                for e in entries:
+                for i, e in enumerate(entries):
                     if e.current:
-                        temps[f"{chip} {e.label}".strip()] = round(e.current, 1)
+                        name = TEMP_CHIPS.get(chip, chip)
+                        label = e.label or (f"Sensor {i + 1}" if len(entries) > 1 else "")
+                        temps[f"{name} {label}".strip()] = round(e.current, 1)
         except (AttributeError, OSError):
             pass
         cpu_temp = None
         for key in temps:
-            if key.split()[0] in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+            if key.split()[0] in ("CPU", "cpu_thermal"):
                 cpu_temp = max(cpu_temp or 0, temps[key])
 
         disks = []
@@ -482,7 +497,7 @@ class Collector:
                       "estimated": estimated, "parts": parts,
                       "today_wh": self.energy_today(), "price": cfg.get("price_per_kwh") or 0},
             "temps": temps,
-            "fans": fans() + [{"group": "Grafikkarte", "chip": "nvidia", "name": g["name"], "rpm": None, "pct": g["fan"]}
+            "fans": fans(names=cfg.get("fan_names")) + [{"group": "Grafikkarte", "chip": "nvidia", "name": g["name"], "rpm": None, "pct": g["fan"]}
                               for g in gpus if g["vendor"] == "NVIDIA" and g.get("fan") is not None],
             "services": self.services,
         }
