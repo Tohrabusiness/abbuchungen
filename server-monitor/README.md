@@ -11,6 +11,7 @@ Kleine Web-App (PWA) für einen Linux-Server: Läuft er? Wie viel Strom zieht er
 - **Netzwerk**: Upload/Download
 - **Sensoren (wie HWMonitor)**: jedes Bauteil (Prozessor, Mainboard, Grafikkarte, SSD …) mit allen Temperaturen, Spannungen, Lüftern, Leistung und Auslastung – jeweils Aktuell, Min und Max
 - **Lüfter**: alle Lüfter mit Live-Drehzahl
+- **Lüftersteuerung**: Lüfter auf Automatik lassen oder von Hand hoch- und runterdrehen, mit Mindestdrehzahl und Notfall-Automatik bei Überhitzung
 - **Dienste**: systemd-Dienste und Docker-Container (läuft / läuft nicht)
 - **Verlauf**: 1 Std, 6 Std, 24 Std, 7 Tage. Lücken in den Linien zeigen, wann der Server aus war.
 
@@ -44,6 +45,10 @@ Nur ausprobieren ohne Installation: `python3 monitor.py` (braucht `psutil`).
 | `idle_watts` | ohne Steckdose: geschätzte Grundlast (Mainboard, Platten, Netzteil) in Watt |
 | `services` | systemd-Dienste, die überwacht werden, z. B. `["ssh", "nginx", "plexmediaserver"]` |
 | `docker` | Docker-Container anzeigen (`true`/`false`) |
+| `fan_names` | eigene Lüfternamen, z. B. `{"fan2": "Gehäuse hinten"}` |
+| `fan_control` | Lüfter in der App steuern (`true`/`false`, Standard aus) |
+| `fan_min_percent` / `fan_min_percent_cpu` | Mindestdrehzahl in % (Standard 20 / 35) |
+| `fan_failsafe_cpu` / `fan_failsafe_gpu` | ab dieser Temperatur (°C) alle Lüfter zurück auf Automatik (Standard 85 / 95) |
 
 ## Mainboard-Sensoren freischalten
 

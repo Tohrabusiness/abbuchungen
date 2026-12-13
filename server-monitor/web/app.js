@@ -181,6 +181,7 @@ function render(s) {
 
   // Sensoren wie HWMonitor
   renderSensors(s);
+  renderFanCtl(s);
 
   // Dienste
   $('services-card').hidden = !s.services.length;
@@ -238,6 +239,90 @@ $('minmax-reset').addEventListener('click', async () => {
   await fetch('api/minmax-reset', { method: 'POST', headers: { 'X-Monitor-Update': '1', ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
   poll();
 });
+
+/* ------------------------------------------------------------ Lüftersteuerung */
+
+let fanLayout = '';
+const fanBusy = new Set();   // Regler, die gerade bedient werden oder deren Befehl unterwegs ist
+
+async function postJSON(path, body) {
+  const token = localStorage.getItem('token');
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'X-Monitor-Update': '1', 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+async function setFan(row, mode, pct) {
+  const id = row.dataset.id;
+  const err = row.querySelector('.fc-err');
+  err.textContent = '';
+  fanBusy.add(id);
+  try {
+    await postJSON('api/fan', { id, mode, pct });
+    await poll();
+  } catch (e) {
+    err.textContent = e.message;
+  } finally {
+    fanBusy.delete(id);
+  }
+}
+
+function renderFanCtl(s) {
+  const fc = s.fan_control || { enabled: false, channels: [] };
+  const box = $('fanctl');
+  const layout = `${fc.enabled}|${fc.channels.map((c) => c.id).join(',')}`;
+  if (layout !== fanLayout) {
+    fanLayout = layout;
+    if (!fc.enabled) {
+      box.innerHTML = `<p class="muted" style="margin:0">Die Lüftersteuerung ist ausgeschaltet. Zum Einschalten in <code>/opt/server-monitor/config.json</code> diese Zeile ergänzen:</p>
+        <pre class="cmd">"fan_control": true,</pre>
+        <p class="hint">Danach unten auf „Aktualisieren“ tippen. Sicherheitsnetz: Mindestdrehzahl, Notfall-Automatik bei Überhitzung, und beim Neustart des Monitors gehen alle Lüfter zurück auf Automatik.</p>`;
+      return;
+    }
+    if (!fc.channels.length) {
+      box.innerHTML = '<p class="muted" style="margin:0">Keine steuerbaren Lüfter gefunden. Der Treiber des Mainboard-Sensors muss geladen sein (siehe Lüfter).</p>';
+      return;
+    }
+    box.innerHTML = '<p class="notice" hidden></p>' + fc.channels.map((c) => `<div class="fc" data-id="${esc(c.id)}">
+        <div class="fc-head"><span class="name">${esc(c.name)} <span class="tag">${esc(c.group)}</span></span><span class="val fc-live"></span></div>
+        <div class="fc-ctl">
+          <div class="seg"><button data-mode="auto">Automatik</button><button data-mode="manual">Manuell</button></div>
+          <input type="range" min="${c.min_pct}" max="100" step="1" aria-label="Drehzahl ${esc(c.name)}">
+          <span class="fc-pct"></span>
+        </div>
+        <div class="fc-err"></div></div>`).join('') +
+      `<p class="hint">Mindestens ${fc.channels.map((c) => `${esc(c.name)} ${c.min_pct} %`).join(', ')}. Notfall: ab ${fc.failsafe_cpu} °C CPU oder ${fc.failsafe_gpu} °C Grafikkarte schaltet die App alle Lüfter sofort zurück auf Automatik, ebenso bei jedem Neustart des Monitors.</p>`;
+    box.querySelectorAll('.fc').forEach((row) => {
+      const slider = row.querySelector('input');
+      const label = row.querySelector('.fc-pct');
+      row.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () =>
+        setFan(row, b.dataset.mode, Number(slider.value))));
+      slider.addEventListener('input', () => { fanBusy.add(row.dataset.id); label.textContent = `${slider.value} %`; });
+      slider.addEventListener('change', () => setFan(row, 'manual', Number(slider.value)));
+    });
+  }
+  if (!fc.enabled || !fc.channels.length) return;
+  const notice = box.querySelector('.notice');
+  notice.hidden = !fc.notice;
+  notice.textContent = fc.notice ? `⚠︎ ${fc.notice}` : '';
+  for (const c of fc.channels) {
+    const row = box.querySelector(`.fc[data-id="${CSS.escape(c.id)}"]`);
+    if (!row) continue;
+    row.querySelector('.fc-live').textContent = c.rpm != null ? `${fmt(c.rpm, 0)} U/min` : '';
+    if (fanBusy.has(c.id)) continue;  // Regler nicht unter dem Finger verschieben
+    const manual = c.mode === 'manual';
+    row.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.mode === (manual ? 'manual' : 'auto')));
+    const slider = row.querySelector('input');
+    slider.disabled = !manual;
+    if (c.pct != null) slider.value = Math.max(c.pct, c.min_pct);
+    row.querySelector('.fc-pct').textContent = manual ? `${slider.value} %` : (c.pct != null ? `${c.pct} %` : 'auto');
+  }
+}
 
 /* ------------------------------------------------------------ Diagramme */
 

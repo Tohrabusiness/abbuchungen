@@ -3,3 +3,4 @@ monitor.db
 VERSION
 .update-*
 *.new
+fan_state.json

@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -43,6 +44,11 @@ DEFAULTS = {
     "psu_efficiency": 0.85,   # Wirkungsgrad des Netzteils (Verluste kommen obendrauf)
     "services": [],           # systemd-Dienste, z. B. ["ssh", "docker", "nginx"]
     "fan_names": {},          # eigene Lüfternamen, z. B. {"fan2": "Gehäuse hinten"}
+    "fan_control": False,     # Lüfter aus der App steuern (true = erlaubt)
+    "fan_min_percent": 20,    # kein Lüfter darf manuell langsamer laufen
+    "fan_min_percent_cpu": 35,
+    "fan_failsafe_cpu": 85,   # ab dieser CPU-Temperatur (°C) alle Lüfter zurück auf Automatik
+    "fan_failsafe_gpu": 95,   # dito für die Grafikkarte
     "docker": True,           # Docker-Container anzeigen, falls Docker installiert ist
     # Woher der Update-Knopf neue Versionen holt (öffentliches GitHub-Repo)
     "update_repo": "Tohrabusiness/abbuchungen",
@@ -402,6 +408,138 @@ def build_sensors(cfg, cpu_pct, freq, cpu_w, gpus, minmax):
     return out
 
 
+# ---------------------------------------------------------------- Lüftersteuerung
+
+STATE_FILE = os.path.join(BASE, "fan_state.json")
+
+
+def write_file(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+class FanControl:
+    """Steuert Lüfter über /sys/class/hwmon/*/pwmN. Merkt sich den ursprünglichen Modus
+    (meist Automatik) und stellt ihn bei Überhitzung, Beenden und Neustart wieder her."""
+
+    def __init__(self, cfg, base="/sys/class/hwmon"):
+        self.cfg = cfg
+        self.base = base
+        self.lock = threading.Lock()
+        self.original = {}   # pwm-Pfad -> ursprünglicher pwmN_enable-Wert
+        self.notice = None
+        self.notice_at = 0
+        # Nach Absturz oder Neustart: alles, was noch manuell steht, zurück auf Automatik
+        try:
+            with open(STATE_FILE) as f:
+                self.original = json.load(f)
+        except (OSError, ValueError):
+            pass
+        if self.original:
+            self.restore_all("Monitor neu gestartet")
+            self.notice = None
+
+    def save(self):
+        try:
+            if self.original:
+                with open(STATE_FILE, "w") as f:
+                    json.dump(self.original, f)
+            elif os.path.exists(STATE_FILE):
+                os.remove(STATE_FILE)
+        except OSError:
+            pass
+
+    def channels(self, names=None):
+        res = []
+        if not os.path.isdir(self.base):
+            return res
+        gigabyte = "gigabyte" in (read_file("/sys/class/dmi/id/board_vendor") or "").lower()
+        for hw in sorted(os.listdir(self.base), key=lambda x: int(re.sub(r"\D", "", x) or 0)):
+            p = os.path.join(self.base, hw)
+            chip = read_file(os.path.join(p, "name")) or hw
+            try:
+                files = set(os.listdir(p))
+            except OSError:
+                continue
+            for f in sorted(files):
+                m = re.match(r"^pwm(\d+)$", f)
+                if not m or f"{f}_enable" not in files:
+                    continue
+                n = int(m.group(1))
+                path = os.path.join(p, f)
+                if not (os.access(path, os.W_OK) and os.access(path + "_enable", os.W_OK)):
+                    continue
+                group = ("Grafikkarte" if chip.startswith(GPU_CHIPS)
+                         else "Mainboard" if chip.startswith(BOARD_CHIPS) else chip)
+                name = fan_label(p, chip, n, group, names or {}, gigabyte) or f"Lüfter {n}"
+                is_cpu = "cpu" in name.lower()
+                enable = num(read_file(path + "_enable"))
+                pwm = num(read_file(path))
+                mode = "manual" if enable == 1 else "full" if enable == 0 else "auto"
+                rpm = num(read_file(os.path.join(p, f"fan{n}_input")))
+                res.append({
+                    "id": f"{chip}/{hw}/{f}", "path": path, "chip": chip, "group": group, "name": name,
+                    "mode": mode, "pct": round(pwm / 255 * 100) if pwm is not None else None, "rpm": rpm,
+                    "min_pct": self.cfg["fan_min_percent_cpu"] if is_cpu else self.cfg["fan_min_percent"],
+                })
+        return res
+
+    def set(self, fan_id, mode, pct=None):
+        ch = next((c for c in self.channels(self.cfg.get("fan_names")) if c["id"] == fan_id), None)
+        if not ch:
+            raise ValueError("Lüfter nicht gefunden")
+        path = ch["path"]
+        with self.lock:
+            if mode == "auto":
+                orig = self.original.pop(path, 2)
+                write_file(path + "_enable", int(orig) if orig not in (1, None) else 2)
+            elif mode == "manual":
+                pct = max(ch["min_pct"], min(100, float(pct)))
+                if path not in self.original:
+                    cur = num(read_file(path + "_enable"))
+                    self.original[path] = int(cur) if cur is not None and cur != 1 else 2
+                write_file(path + "_enable", 1)
+                write_file(path, round(pct / 100 * 255))
+            else:
+                raise ValueError("Unbekannter Modus")
+            self.save()
+
+    def restore_all(self, reason):
+        with self.lock:
+            for path, orig in list(self.original.items()):
+                try:
+                    write_file(path + "_enable", int(orig) if orig not in (1, None) else 2)
+                except OSError:
+                    pass
+            if self.original:
+                self.notice = f"Alle Lüfter zurück auf Automatik: {reason}"
+                self.notice_at = time.time()
+            self.original = {}
+            self.save()
+
+    def check(self, cpu_temp, gpus):
+        """Notfall: bei zu hoher Temperatur sofort alles zurück auf Automatik."""
+        if not self.original:
+            return
+        if cpu_temp is not None and cpu_temp >= self.cfg["fan_failsafe_cpu"]:
+            self.restore_all(f"CPU {cpu_temp:.0f} °C erreicht")
+        hot = [g for g in gpus if g.get("temp") is not None and g["temp"] >= self.cfg["fan_failsafe_gpu"]]
+        if hot:
+            self.restore_all(f"Grafikkarte {hot[0]['temp']:.0f} °C erreicht")
+
+    def status(self):
+        enabled = bool(self.cfg.get("fan_control"))
+        chans = self.channels(self.cfg.get("fan_names")) if enabled else []
+        for c in chans:
+            c.pop("path")
+        notice = self.notice if self.notice and time.time() - self.notice_at < 600 else None
+        return {"enabled": enabled, "channels": chans, "notice": notice,
+                "failsafe_cpu": self.cfg["fan_failsafe_cpu"], "failsafe_gpu": self.cfg["fan_failsafe_gpu"]}
+
+
+FANCTL = None
+
+
 # ---------------------------------------------------------------- Dienste
 
 # Gigabyte verdrahtet die ITE-Lüfteranschlüsse immer gleich
@@ -609,6 +747,9 @@ class Collector:
         if total_w is not None and 0 < dt < cfg["interval"] * 4:
             self.add_energy(total_w, dt)
 
+        if FANCTL:
+            FANCTL.check(cpu_temp, gpus)
+
         if now - self.services_at > 30:
             self.services = services_status(cfg.get("services") or [], cfg.get("docker"))
             self.services_at = now
@@ -649,6 +790,7 @@ class Collector:
             "temps": temps,
             "sensors": build_sensors(cfg, cpu, freq, cpu_w, gpus, self.minmax),
             "minmax_since": self.minmax_since,
+            "fan_control": FANCTL.status() if FANCTL else {"enabled": False, "channels": []},
             "fans": fans(names=cfg.get("fan_names")) + [{"group": "Grafikkarte", "chip": "nvidia", "name": g["name"], "rpm": None, "pct": g["fan"]}
                               for g in gpus if g["vendor"] == "NVIDIA" and g.get("fan") is not None],
             "services": self.services,
@@ -819,6 +961,8 @@ def restart_soon():
     """Startet das Programm mit der neuen monitor.py neu (gleicher Prozess, gleicher Port)."""
     def go():
         time.sleep(1)
+        if FANCTL:
+            FANCTL.restore_all("Neustart")
         sys.stdout.flush()
         sys.stderr.flush()
         os.execv(sys.executable, [sys.executable] + sys.argv)
@@ -856,10 +1000,24 @@ def make_handler(collector, cfg, updater):
 
         def do_POST(self):
             u = urlparse(self.path)
-            if u.path not in ("/api/update", "/api/minmax-reset"):
+            if u.path not in ("/api/update", "/api/minmax-reset", "/api/fan"):
                 return self.send_json({"error": "nicht gefunden"}, 404)
             if not self.authorized():
                 return
+            if u.path == "/api/fan":
+                if self.headers.get("X-Monitor-Update") != "1":
+                    return self.send_json({"error": "Header fehlt"}, 400)
+                if not cfg.get("fan_control"):
+                    return self.send_json({"error": "Lüftersteuerung ist in der config.json ausgeschaltet"}, 403)
+                try:
+                    length = min(int(self.headers.get("Content-Length") or 0), 10000)
+                    data = json.loads(self.rfile.read(length) or b"{}")
+                    FANCTL.set(str(data.get("id")), data.get("mode"), data.get("pct"))
+                except (ValueError, TypeError) as e:
+                    return self.send_json({"error": str(e)}, 400)
+                except OSError as e:
+                    return self.send_json({"error": f"Lüfter lässt sich nicht steuern: {e}"}, 500)
+                return self.send_json({"ok": True})
             if u.path == "/api/minmax-reset":
                 if self.headers.get("X-Monitor-Update") != "1":
                     return self.send_json({"error": "Header fehlt"}, 400)
@@ -932,6 +1090,14 @@ def make_handler(collector, cfg, updater):
 def main():
     cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(BASE, "config.json")
     cfg = load_config(cfg_path)
+    global FANCTL
+    FANCTL = FanControl(cfg)
+
+    def stop(signum, frame):  # systemctl stop / Herunterfahren: Lüfter zurück auf Automatik
+        FANCTL.restore_all("Monitor beendet")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     collector = Collector(cfg)
     threading.Thread(target=collector.loop, daemon=True).start()
     server = ThreadingHTTPServer((cfg["bind"], cfg["port"]), make_handler(collector, cfg, Updater(cfg)))
