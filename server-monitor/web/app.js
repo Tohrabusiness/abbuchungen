@@ -292,7 +292,7 @@ function renderFanCtl(s) {
         <div class="fc-head"><span class="name">${esc(c.name)} <span class="tag">${esc(c.group)}</span></span><span class="val fc-live"></span></div>
         <div class="fc-ctl">
           <div class="seg"><button data-mode="auto">Automatik</button><button data-mode="manual">Manuell</button></div>
-          <input type="range" min="${c.min_pct}" max="100" step="1" aria-label="Drehzahl ${esc(c.name)}">
+          <input type="range" min="0" max="100" step="1" data-min="${c.min_pct}" aria-label="Drehzahl ${esc(c.name)}">
           <span class="fc-pct"></span>
         </div>
         <div class="fc-err"></div></div>`).join('') +
@@ -300,9 +300,27 @@ function renderFanCtl(s) {
     box.querySelectorAll('.fc').forEach((row) => {
       const slider = row.querySelector('input');
       const label = row.querySelector('.fc-pct');
-      row.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () =>
-        setFan(row, b.dataset.mode, Number(slider.value))));
-      slider.addEventListener('input', () => { fanBusy.add(row.dataset.id); label.textContent = `${slider.value} %`; });
+      const min = Number(slider.dataset.min);
+      row.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+        if (b.dataset.mode === 'auto') {
+          slider.value = 0;  // sofort sichtbar zurück auf 0
+          slider.disabled = true;
+          label.textContent = 'Auto';
+          setFan(row, 'auto');
+        } else {
+          // Manuell startet bei der Stufe, mit der der Lüfter gerade läuft: kein Sprung
+          const start = Math.max(min, Number(row.dataset.actual) || 50);
+          slider.disabled = false;
+          slider.value = start;
+          label.textContent = `${start} %`;
+          setFan(row, 'manual', start);
+        }
+      }));
+      slider.addEventListener('input', () => {
+        fanBusy.add(row.dataset.id);
+        if (Number(slider.value) < min) slider.value = min;  // Mindestdrehzahl
+        label.textContent = `${slider.value} %`;
+      });
       slider.addEventListener('change', () => setFan(row, 'manual', Number(slider.value)));
     });
   }
@@ -318,9 +336,10 @@ function renderFanCtl(s) {
     const manual = c.mode === 'manual';
     row.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.mode === (manual ? 'manual' : 'auto')));
     const slider = row.querySelector('input');
+    row.dataset.actual = c.pct ?? '';
     slider.disabled = !manual;
-    if (c.pct != null) slider.value = Math.max(c.pct, c.min_pct);
-    row.querySelector('.fc-pct').textContent = manual ? `${slider.value} %` : (c.pct != null ? `${c.pct} %` : 'auto');
+    slider.value = manual ? Math.max(c.pct ?? 0, c.min_pct) : 0;
+    row.querySelector('.fc-pct').textContent = manual ? `${slider.value} %` : 'Auto';
   }
 }
 

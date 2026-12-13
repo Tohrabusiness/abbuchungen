@@ -426,7 +426,7 @@ class FanControl:
         self.cfg = cfg
         self.base = base
         self.lock = threading.Lock()
-        self.original = {}   # pwm-Pfad -> ursprünglicher pwmN_enable-Wert
+        self.original = {}   # pwm-Pfad -> {"enable": …, "pwm": …} so, wie es vor dem ersten Eingriff war
         self.notice = None
         self.notice_at = 0
         # Nach Absturz oder Neustart: alles, was noch manuell steht, zurück auf Automatik
@@ -475,7 +475,8 @@ class FanControl:
                 is_cpu = "cpu" in name.lower()
                 enable = num(read_file(path + "_enable"))
                 pwm = num(read_file(path))
-                mode = "manual" if enable == 1 else "full" if enable == 0 else "auto"
+                # "Manuell" heißt: die App steuert ihn. Alles andere ist die Einstellung aus dem BIOS.
+                mode = "manual" if path in self.original else "auto"
                 rpm = num(read_file(os.path.join(p, f"fan{n}_input")))
                 res.append({
                     "id": f"{chip}/{hw}/{f}", "path": path, "chip": chip, "group": group, "name": name,
@@ -491,24 +492,35 @@ class FanControl:
         path = ch["path"]
         with self.lock:
             if mode == "auto":
-                orig = self.original.pop(path, 2)
-                write_file(path + "_enable", int(orig) if orig not in (1, None) else 2)
+                if path in self.original:
+                    self.restore(path, self.original.pop(path))
             elif mode == "manual":
                 pct = max(ch["min_pct"], min(100, float(pct)))
-                if path not in self.original:
-                    cur = num(read_file(path + "_enable"))
-                    self.original[path] = int(cur) if cur is not None and cur != 1 else 2
+                if path not in self.original:  # Zustand vor dem ersten Eingriff merken
+                    self.original[path] = {"enable": num(read_file(path + "_enable")), "pwm": num(read_file(path))}
                 write_file(path + "_enable", 1)
                 write_file(path, round(pct / 100 * 255))
             else:
                 raise ValueError("Unbekannter Modus")
             self.save()
 
+    @staticmethod
+    def restore(path, orig):
+        """Stellt Modus und Stufe genau so wieder her, wie sie vor dem Eingriff waren."""
+        if not isinstance(orig, dict):  # Statusdatei einer älteren Version
+            orig = {"enable": orig, "pwm": None}
+        enable = int(orig["enable"]) if orig.get("enable") is not None else 2
+        write_file(path + "_enable", enable)
+        if enable == 1 and orig.get("pwm") is not None:  # BIOS hatte eine feste Stufe eingestellt
+            write_file(path, int(orig["pwm"]))
+        if num(read_file(path + "_enable")) != enable:
+            raise OSError("Der Treiber hat die ursprüngliche Lüftereinstellung nicht übernommen")
+
     def restore_all(self, reason):
         with self.lock:
             for path, orig in list(self.original.items()):
                 try:
-                    write_file(path + "_enable", int(orig) if orig not in (1, None) else 2)
+                    self.restore(path, orig)
                 except OSError:
                     pass
             if self.original:
