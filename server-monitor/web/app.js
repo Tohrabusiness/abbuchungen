@@ -383,7 +383,7 @@ function renderFanCtl(s) {
   for (const c of fc.channels) {
     const row = box.querySelector(`.fc[data-id="${CSS.escape(c.id)}"]`);
     if (!row) continue;
-    row.querySelector('.fc-live').textContent = c.rpm != null ? `${fmt(c.rpm, 0)} U/min` : '';
+    row.querySelector('.fc-live').textContent = [c.rpm != null ? `${fmt(c.rpm, 0)} U/min` : '', c.pct != null ? `${c.pct} %` : ''].filter(Boolean).join(' · ');
     row.querySelector('.fc-warn').textContent = c.problem ? `⚠︎ ${c.problem}` : '';
     if (fanBusy.has(c.id)) continue;  // Regler nicht unter dem Finger verschieben
     const manual = c.mode === 'manual';

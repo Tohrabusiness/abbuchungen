@@ -502,16 +502,15 @@ class FanControl:
                 pct = max(ch["min_pct"], min(100, float(pct)))
                 if path not in self.original:  # Zustand vor dem ersten Eingriff merken
                     self.original[path] = {"enable": num(read_file(path + "_enable")), "pwm": num(read_file(path))}
-                    self.applied[path] = {"rpm0": ch["rpm"], "pwm0": num(read_file(path))}
                 value = round(pct / 100 * 255)
+                before = num(read_file(path))  # Stufe direkt vor diesem Schritt (0–255)
                 try:
                     write_file(path + "_enable", 1)
                     write_file(path, value)
                 except OSError as e:
                     raise OSError(f"Der Treiber lehnt die Einstellung ab ({e.strerror or e}). "
                                   "Im BIOS den Lüfter auf „Manual“ bzw. PWM stellen und neu versuchen.")
-                base = self.applied.setdefault(path, {"rpm0": ch["rpm"], "pwm0": ch["pct"]})
-                base.update({"pwm": value, "at": time.time()})
+                self.applied[path] = {"rpm0": ch["rpm"], "pwm0": before, "pwm": value, "at": time.time()}
             else:
                 raise ValueError("Unbekannter Modus")
             self.save()
@@ -529,6 +528,9 @@ class FanControl:
             return ("Das Mainboard überschreibt die Einstellung sofort wieder (BIOS-Lüftersteuerung „Smart Fan“). "
                     "Im BIOS für diesen Lüfter „Manual“ wählen oder Smart Fan ausschalten.")
         pwm0, rpm0 = a.get("pwm0"), a.get("rpm0")
+        if age > 4 and pwm0 is not None and abs(a["pwm"] - pwm0) <= 8:
+            return (f"Der Lüfter lief schon vorher mit {round(pwm0 / 255 * 100)} %, deshalb ändert sich nichts. "
+                    "Zum Testen den Regler deutlich weiter runter oder hoch schieben.")
         if age > 10 and rpm is not None and rpm0 and pwm0 is not None and abs(a["pwm"] - pwm0) > 50 \
                 and abs(rpm - rpm0) < max(120, rpm0 * 0.08):
             return (f"Die Drehzahl bleibt bei etwa {rpm0:.0f} U/min. Meist ist im BIOS der Anschluss auf "
