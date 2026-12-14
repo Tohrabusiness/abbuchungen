@@ -67,10 +67,10 @@ body {
   background: var(--glass);
   -webkit-backdrop-filter: saturate(180%) blur(22px); backdrop-filter: saturate(180%) blur(22px);
 }
-/* iPhone: Safari zeichnet alles unter der Statusleiste (Uhr, Akku) unscharf.
-   Die Knöpfe sitzen deshalb immer darunter, auch wenn Safari keinen Abstand meldet. */
+/* iPhone: Eine oben festklebende Leiste rutscht beim Scrollen unter die Statusleiste
+   (Uhr, Akku), und Safari zeichnet sie dort unscharf. Auf dem Handy scrollt sie deshalb mit. */
 @media (pointer: coarse) {
-  .top { padding-top: max(calc(env(safe-area-inset-top) + 12px), 58px); padding-bottom: 12px; }
+  .top { position: relative; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 .brand { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top-right { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
