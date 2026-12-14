@@ -346,6 +346,7 @@ function renderFanCtl(s) {
           <input type="range" min="0" max="100" step="1" data-min="${c.min_pct}" aria-label="Drehzahl ${esc(c.name)}">
           <span class="fc-pct"></span>
         </div>
+        <div class="fc-warn"></div>
         <div class="fc-err"></div></div>`).join('') +
       `<p class="hint">Mindestens ${fc.channels.map((c) => `${esc(c.name)} ${c.min_pct} %`).join(', ')}. Notfall: ab ${fc.failsafe_cpu} °C CPU oder ${fc.failsafe_gpu} °C Grafikkarte schaltet die App alle Lüfter sofort zurück auf Automatik, ebenso bei jedem Neustart des Monitors.</p>`;
     box.querySelectorAll('.fc').forEach((row) => {
@@ -383,6 +384,7 @@ function renderFanCtl(s) {
     const row = box.querySelector(`.fc[data-id="${CSS.escape(c.id)}"]`);
     if (!row) continue;
     row.querySelector('.fc-live').textContent = c.rpm != null ? `${fmt(c.rpm, 0)} U/min` : '';
+    row.querySelector('.fc-warn').textContent = c.problem ? `⚠︎ ${c.problem}` : '';
     if (fanBusy.has(c.id)) continue;  // Regler nicht unter dem Finger verschieben
     const manual = c.mode === 'manual';
     row.querySelectorAll('.seg button').forEach((b) => b.classList.toggle('on', b.dataset.mode === (manual ? 'manual' : 'auto')));

@@ -429,6 +429,7 @@ class FanControl:
         self.original = {}   # pwm-Pfad -> {"enable": …, "pwm": …} so, wie es vor dem ersten Eingriff war
         self.notice = None
         self.notice_at = 0
+        self.applied = {}    # pwm-Pfad -> was die App zuletzt geschrieben hat, für die Selbstkontrolle
         # Nach Absturz oder Neustart: alles, was noch manuell steht, zurück auf Automatik
         try:
             with open(STATE_FILE) as f:
@@ -478,10 +479,12 @@ class FanControl:
                 # "Manuell" heißt: die App steuert ihn. Alles andere ist die Einstellung aus dem BIOS.
                 mode = "manual" if path in self.original else "auto"
                 rpm = num(read_file(os.path.join(p, f"fan{n}_input")))
+                problem = self.diagnose(path, enable, pwm, rpm) if mode == "manual" else None
                 res.append({
                     "id": f"{chip}/{hw}/{f}", "path": path, "chip": chip, "group": group, "name": name,
                     "mode": mode, "pct": round(pwm / 255 * 100) if pwm is not None else None, "rpm": rpm,
                     "min_pct": self.cfg["fan_min_percent_cpu"] if is_cpu else self.cfg["fan_min_percent"],
+                    "problem": problem,
                 })
         return res
 
@@ -492,17 +495,45 @@ class FanControl:
         path = ch["path"]
         with self.lock:
             if mode == "auto":
+                self.applied.pop(path, None)
                 if path in self.original:
                     self.restore(path, self.original.pop(path))
             elif mode == "manual":
                 pct = max(ch["min_pct"], min(100, float(pct)))
                 if path not in self.original:  # Zustand vor dem ersten Eingriff merken
                     self.original[path] = {"enable": num(read_file(path + "_enable")), "pwm": num(read_file(path))}
-                write_file(path + "_enable", 1)
-                write_file(path, round(pct / 100 * 255))
+                    self.applied[path] = {"rpm0": ch["rpm"], "pwm0": num(read_file(path))}
+                value = round(pct / 100 * 255)
+                try:
+                    write_file(path + "_enable", 1)
+                    write_file(path, value)
+                except OSError as e:
+                    raise OSError(f"Der Treiber lehnt die Einstellung ab ({e.strerror or e}). "
+                                  "Im BIOS den Lüfter auf „Manual“ bzw. PWM stellen und neu versuchen.")
+                base = self.applied.setdefault(path, {"rpm0": ch["rpm"], "pwm0": ch["pct"]})
+                base.update({"pwm": value, "at": time.time()})
             else:
                 raise ValueError("Unbekannter Modus")
             self.save()
+
+    def diagnose(self, path, enable, pwm, rpm):
+        """Prüft ein paar Sekunden nach dem Verstellen, ob der Lüfter wirklich reagiert."""
+        a = self.applied.get(path)
+        if not a or "at" not in a:
+            return None
+        age = time.time() - a["at"]
+        if rpm == 0:
+            return "Dieser Anschluss meldet 0 U/min: Hier steckt vermutlich kein Lüfter."
+        # Der Treiber liest den Chip nur etwa alle 1,5 s neu aus, deshalb erst nach 4 s prüfen
+        if age > 4 and (enable != 1 or (pwm is not None and abs(pwm - a["pwm"]) > 5)):
+            return ("Das Mainboard überschreibt die Einstellung sofort wieder (BIOS-Lüftersteuerung „Smart Fan“). "
+                    "Im BIOS für diesen Lüfter „Manual“ wählen oder Smart Fan ausschalten.")
+        pwm0, rpm0 = a.get("pwm0"), a.get("rpm0")
+        if age > 10 and rpm is not None and rpm0 and pwm0 is not None and abs(a["pwm"] - pwm0) > 50 \
+                and abs(rpm - rpm0) < max(120, rpm0 * 0.08):
+            return (f"Die Drehzahl bleibt bei etwa {rpm0:.0f} U/min. Meist ist im BIOS der Anschluss auf "
+                    "„Voltage/DC“ statt „PWM“ gestellt (oder umgekehrt), oder der Lüfter hat nur 3 Pins.")
+        return None
 
     @staticmethod
     def restore(path, orig):
@@ -527,6 +558,7 @@ class FanControl:
                 self.notice = f"Alle Lüfter zurück auf Automatik: {reason}"
                 self.notice_at = time.time()
             self.original = {}
+            self.applied = {}
             self.save()
 
     def check(self, cpu_temp, gpus):
