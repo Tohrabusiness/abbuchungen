@@ -70,6 +70,7 @@ body {
 /* iPhone: Eine oben festklebende Leiste rutscht beim Scrollen unter die Statusleiste
    (Uhr, Akku), und Safari zeichnet sie dort unscharf. Auf dem Handy scrollt sie deshalb mit. */
 @media (pointer: coarse) {
+  .top { padding-top: max(calc(env(safe-area-inset-top) + 24px), 72px); padding-bottom: 12px; }
   .top { position: relative; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 .brand { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

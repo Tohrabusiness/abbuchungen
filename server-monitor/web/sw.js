@@ -1,7 +1,7 @@
 /* Service Worker: hält die App-Oberfläche vor, damit sie auch startet,
  * wenn der Server aus ist – und dann "Offline" anzeigen kann.
  * Messwerte (/api/) werden nie zwischengespeichert. */
-const CACHE = 'server-monitor-v14';
+const CACHE = 'server-monitor-v15';
 const ASSETS = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (e) => {
