@@ -3,7 +3,7 @@
  * Antwortet der Server nicht, wird er als "Offline" angezeigt. */
 'use strict';
 
-const POLL_MS = 3000;
+const POLL_MS = 1000;
 const HISTORY_MS = 30000;
 const $ = (id) => document.getElementById(id);
 
@@ -62,7 +62,10 @@ async function api(path) {
   }
 }
 
+let polling = false;  // bei langsamem Netz nicht mehrere Abfragen übereinander stapeln
 async function poll() {
+  if (polling) return;
+  polling = true;
   try {
     const s = await api('api/status');
     if (s.starting) return;
@@ -85,6 +88,8 @@ async function poll() {
     setOnline(false, lastOk
       ? `Zuletzt erreichbar: ${new Date(lastOk).toLocaleTimeString('de-DE')} Uhr (vor ${duration((Date.now() - lastOk) / 1000)})`
       : 'Noch keine Verbindung seit dem Öffnen der App.');
+  } finally {
+    polling = false;
   }
 }
 

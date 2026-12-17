@@ -33,7 +33,8 @@ DEFAULTS = {
     "bind": "0.0.0.0",
     "port": 8085,
     "token": "",              # leer = kein Passwort; sonst muss die App diesen Schlüssel senden
-    "interval": 5,            # Sekunden zwischen zwei Messungen
+    "live_interval": 1,       # Sekunden zwischen zwei Live-Messungen (was die App anzeigt)
+    "interval": 5,            # Sekunden zwischen zwei gespeicherten Messungen (Verlauf)
     "keep_days": 14,          # wie lange der Verlauf gespeichert bleibt
     "db": os.path.join(BASE, "monitor.db"),
     "price_per_kwh": 0.0,     # z. B. 0.32 -> Kosten in Euro werden angezeigt
@@ -193,14 +194,42 @@ def pci_name(slot, fallback):
 _RT = re.compile(r"gpu ([\d.]+)%.*?vram ([\d.]+)% ([\d.]+)mb")
 
 
+_rt_latest = {}   # slot -> (Zeit, Zeile) der letzten radeontop-Ausgabe
+_rt_threads = {}
+
+
+def _radeontop_stream(slot, bus):
+    """radeontop läuft dauerhaft und schreibt jede Sekunde eine Zeile. So kostet eine
+    Messung keine Sekunde Wartezeit, und die App kann jede Sekunde neue Werte zeigen."""
+    cmd = ["radeontop", "-d", "-"] + (["-b", bus] if bus else [])
+    while True:
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for line in p.stdout:
+                if "gpu" in line:
+                    _rt_latest[slot] = (time.monotonic(), line)
+            p.wait()
+        except OSError:
+            pass
+        time.sleep(10)  # abgestürzt oder nicht startbar: später neu versuchen
+
+
 def radeontop(slot):
     """Auslastung und VRAM für ältere AMD-Karten (Treiber "radeon", z. B. HD 5000/6000/7000),
     die das nicht selbst melden. Braucht das Paket radeontop und root."""
     if not shutil.which("radeontop"):
         return None
     bus = slot.split(":")[1] if slot.count(":") >= 2 else None
-    cmd = ["radeontop", "-d", "-", "-l", "1"] + (["-b", bus] if bus else [])
-    m = _RT.search(run(cmd, timeout=5) or "")
+    if slot not in _rt_threads:
+        t = threading.Thread(target=_radeontop_stream, args=(slot, bus), daemon=True)
+        t.start()
+        _rt_threads[slot] = t
+        for _ in range(30):  # beim ersten Mal kurz auf die erste Zeile warten
+            if slot in _rt_latest:
+                break
+            time.sleep(0.1)
+    at, line = _rt_latest.get(slot, (0, ""))
+    m = _RT.search(line) if time.monotonic() - at < 10 else None
     if not m:
         return None
     util, vram_pct, vram_mb = (float(x) for x in m.groups())
@@ -882,7 +911,7 @@ class Collector:
             total_w = round(sum(x["watts"] for x in parts), 1)
             source, estimated = ("geschätzt, nur Prozessor gemessen" if cpu_w is not None else "geschätzt"), True
 
-        if total_w is not None and 0 < dt < cfg["interval"] * 4:
+        if total_w is not None and 0 < dt < max(cfg["live_interval"], 1) * 10:
             self.add_energy(total_w, dt)
 
         if FANCTL:
@@ -894,10 +923,12 @@ class Collector:
 
         gpu0 = gpus[0] if gpus else {}
         vram = (100 * gpu0["mem_used"] / gpu0["mem_total"]) if gpu0.get("mem_total") else None
-        with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?)",
-                            (int(now), cpu, vm.percent, total_w, gpu0.get("util"), vram, cpu_temp))
-            self.db.commit()
+        if now - getattr(self, "stored_at", 0) >= cfg["interval"] - 0.2:  # Verlauf nur alle paar Sekunden speichern
+            self.stored_at = now
+            with self.lock:
+                self.db.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?)",
+                                (int(now), cpu, vm.percent, total_w, gpu0.get("util"), vram, cpu_temp))
+                self.db.commit()
 
         snap = {
             "time": now,
@@ -961,9 +992,9 @@ class Collector:
                 print("Fehler beim Messen:", e, file=sys.stderr)
             last = now
             n += 1
-            if n % 720 == 0:
+            if n % 3600 == 0:
                 self.prune()
-            time.sleep(max(0.5, self.cfg["interval"] - (time.monotonic() - now)))
+            time.sleep(max(0.2, self.cfg["live_interval"] - (time.monotonic() - now)))
 
     def history(self, hours):
         since = int(time.time() - hours * 3600)
