@@ -5,6 +5,7 @@ und liefert sie zusammen mit der Web-App über HTTP aus.
 Einzige Abhängigkeit: psutil  (apt install python3-psutil  oder  pip install psutil)
 Start:  python3 monitor.py [pfad/zur/config.json]
 """
+import glob
 import json
 import os
 import platform
@@ -44,6 +45,8 @@ DEFAULTS = {
     "gpu_watts": None,        # Grafikkarte ohne eigene Strommessung: {"idle": 27, "max": 151}; None = 20 / 150
     "psu_efficiency": 0.85,   # Wirkungsgrad des Netzteils (Verluste kommen obendrauf)
     "services": [],           # systemd-Dienste, z. B. ["ssh", "docker", "nginx"]
+    "services_auto": True,    # selbst eingerichtete Dienste (/etc/systemd/system, Benutzer-Dienste) automatisch zeigen
+    "service_names": {},      # eigene Namen, z. B. {"tradingbot.service": "Trading-Bot"}
     "fan_names": {},          # eigene Lüfternamen, z. B. {"fan2": "Gehäuse hinten"}
     "fan_control": False,     # Lüfter aus der App steuern (true = erlaubt)
     "fan_min_percent": 20,    # kein Lüfter darf manuell langsamer laufen
@@ -620,12 +623,31 @@ FANCTL = None
 _unit_desc = {}
 
 
-def unit_description(unit):
-    """Klartext-Name eines systemd-Dienstes, z. B. "OH/WW Pruefung"."""
-    if unit not in _unit_desc:
-        out = run(["systemctl", "show", "-p", "Description", "--value", unit]) if shutil.which("systemctl") else None
-        _unit_desc[unit] = (out or "").strip()
-    return _unit_desc[unit]
+SERVICE_NAMES = {}  # aus der config: eigene Namen für Dienste
+
+
+def pretty_unit(unit):
+    """tradingbot-signal-worker.service -> "Tradingbot Signal Worker"."""
+    base = re.sub(r"\.(service|timer)$", "", unit)
+    return " ".join(w[:1].upper() + w[1:] for w in re.split(r"[-_.@]+", base) if w)
+
+
+def unit_description(unit, user=None):
+    """Klartext-Name eines systemd-Dienstes, z. B. "OH/WW Pruefung".
+    Reihenfolge: eigener Name aus der config, dann die Beschreibung im Dienst, dann der hübsch gemachte Dateiname."""
+    full = unit if "." in unit else unit + ".service"
+    for k in (unit, full, full.rsplit(".", 1)[0]):
+        if k in SERVICE_NAMES:
+            return SERVICE_NAMES[k]
+    key = (unit, user)
+    if key not in _unit_desc:
+        cmd = ["systemctl"] + (["--user", "-M", f"{user}@"] if user else []) + ["show", "-p", "Description", "--value", unit]
+        out = (run(cmd) or "").strip() if shutil.which("systemctl") else ""
+        # Manche Dienste beschreiben sich nur mit ihrem Dateinamen: dann lieber hübsch machen
+        if not out or out.lower() in (full.lower(), full.rsplit(".", 1)[0].lower()):
+            out = pretty_unit(unit) if user or os.path.exists(f"/etc/systemd/system/{full}") else out
+        _unit_desc[key] = out
+    return _unit_desc[key]
 
 
 FRIENDLY = {"obs": "OBS Studio", "firefox": "Firefox", "chrome": "Google Chrome", "chromium": "Chromium",
@@ -759,15 +781,46 @@ def has_battery():
         if os.path.isdir("/sys/class/power_supply") else False
 
 
-def services_status(names, docker):
+def own_services():
+    """Selbst eingerichtete Dienste finden, z. B. von einem Trading-Bot: alle Dienst-Dateien in
+    /etc/systemd/system und in den Benutzer-Ordnern ~/.config/systemd/user. Paket-Dienste aus
+    /usr/lib (Apache, MariaDB …) gehören nicht dazu, die kommen über "services" in der config."""
+    found = []
+    places = [("/etc/systemd/system", None)]
+    for home in glob.glob("/home/*") + ["/root"]:
+        places.append((os.path.join(home, ".config/systemd/user"), os.path.basename(home)))
+    for d, user in places:
+        try:
+            files = os.listdir(d)
+        except OSError:
+            continue
+        for f in sorted(files):
+            p = os.path.join(d, f)
+            # Verknüpfungen sind Aliase oder abgeschaltete Dienste, "@"-Vorlagen sind keine echten Dienste
+            if not f.endswith(".service") or "@" in f or os.path.islink(p) or not os.path.isfile(p):
+                continue
+            if f == "server-monitor.service":
+                continue
+            timer = f[:-8] + ".timer"
+            try:
+                age = time.time() - os.path.getmtime(p)
+            except OSError:
+                age = None
+            found.append({"unit": f, "user": user, "timer": timer if os.path.exists(os.path.join(d, timer)) else None,
+                          "new": age is not None and age < 7 * 86400})
+    return found
+
+
+def services_status(names, docker, auto=True):
     res = []
-    def unit_state(n):
+    def unit_state(n, user=None):
+        base = ["systemctl"] + (["--user", "-M", f"{user}@"] if user else [])
         try:  # is-active liefert bei "inactive" einen Exitcode != 0, daher nicht run()
-            load = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", n],
+            load = subprocess.run(base + ["show", "-p", "LoadState", "--value", n],
                                   capture_output=True, text=True, timeout=4).stdout.strip()
             if load == "not-found":
                 return None
-            r = subprocess.run(["systemctl", "is-active", n], capture_output=True, text=True, timeout=4)
+            r = subprocess.run(base + ["is-active", n], capture_output=True, text=True, timeout=4)
             return r.stdout.strip() or "unbekannt"
         except (OSError, subprocess.SubprocessError):
             return "unbekannt"
@@ -782,6 +835,22 @@ def services_status(names, docker):
             state = "nicht installiert"
         res.append({"name": n, "kind": "systemd", "ok": state == "active", "state": state,
                     "desc": unit_description(n) if state != "nicht installiert" else ""})
+    if auto and shutil.which("systemctl"):
+        have = {x["name"] if x["name"].endswith(".service") else x["name"] + ".service" for x in res}
+        for s in own_services():
+            if s["unit"] in have:
+                continue
+            state = unit_state(s["unit"], s["user"])
+            if state is None:
+                continue
+            ok = state == "active"
+            if s["timer"] and not ok:  # läuft nach Zeitplan: in Ordnung, solange der Zeitplan aktiv ist
+                t = unit_state(s["timer"], s["user"])
+                ok = t == "active" and state != "failed"
+                state = "wartet auf nächsten Lauf" if ok else (state if state == "failed" else f"Zeitplan {t}")
+            res.append({"name": s["unit"][:-8], "kind": "user" if s["user"] else "systemd", "ok": ok, "state": state,
+                        "desc": unit_description(s["unit"], s["user"]), "new": s["new"], "timer": bool(s["timer"]),
+                        "own": True})
     if docker and shutil.which("docker"):
         out = run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
         for line in (out or "").strip().splitlines():
@@ -918,7 +987,7 @@ class Collector:
             FANCTL.check(cpu_temp, gpus)
 
         if now - self.services_at > 30:
-            self.services = services_status(cfg.get("services") or [], cfg.get("docker"))
+            self.services = services_status(cfg.get("services") or [], cfg.get("docker"), cfg.get("services_auto", True))
             self.services_at = now
 
         gpu0 = gpus[0] if gpus else {}
@@ -1368,6 +1437,7 @@ def main():
     cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(BASE, "config.json")
     cfg = load_config(cfg_path)
     global FANCTL
+    SERVICE_NAMES.update(cfg.get("service_names") or {})
     FANCTL = FanControl(cfg)
 
     def stop(signum, frame):  # systemctl stop / Herunterfahren: Lüfter zurück auf Automatik

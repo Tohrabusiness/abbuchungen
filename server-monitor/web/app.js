@@ -210,11 +210,16 @@ function render(s) {
   // Dienste
   $('services-card').hidden = !s.services.length;
   $('services').hidden = !s.services.length;
-  $('services').innerHTML = s.services.map((x) => `<div class="svc ${x.ok ? 'ok' : 'bad'}">
+  $('services').innerHTML = s.services.map((x) => {
+    const kind = x.kind === 'docker' ? 'Docker' : x.timer ? 'Zeitplan' : x.kind === 'user' ? 'Benutzer-Dienst' : 'Dienst';
+    const detail = x.state && x.state !== 'active' ? x.state : '';
+    const sub = [x.desc ? x.name : '', detail].filter(Boolean).map(esc).join(' · ');
+    return `<div class="svc ${x.ok ? 'ok' : 'bad'}">
       <span class="ico" aria-hidden="true">${x.ok ? '✓' : '!'}</span>
-      <span class="n">${esc(x.desc || x.name)}<span class="tag">${x.kind === 'docker' ? 'Docker' : 'Dienst'}</span>
-        ${x.desc ? `<span class="unit-name">${esc(x.name)}</span>` : ''}</span>
-      <span class="s">${x.ok ? 'läuft' : 'läuft nicht'} · ${esc(x.state)}</span></div>`).join('');
+      <span class="n"><span class="t">${esc(x.desc || x.name)}</span>
+        <span class="sub"><span class="tag">${kind}</span>${x.new ? '<span class="tag new">neu</span>' : ''}${sub ? `<span class="unit-name">${sub}</span>` : ''}</span></span>
+      <span class="s">${x.timer && x.ok ? 'bereit' : x.ok ? 'läuft' : 'läuft nicht'}</span></div>`;
+  }).join('');
 }
 
 /* ------------------------------------------------------------ Programme */

@@ -256,9 +256,13 @@ svg .marker { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
 .svc .ico { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; flex-shrink: 0; }
 .svc.ok .ico { background: var(--good); }
 .svc.bad .ico { background: var(--bad); }
-.svc .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.svc .s { color: var(--muted); font-size: 13px; text-align: right; }
-.svc .unit-name { display: block; color: var(--muted); font-size: 12px; }
+.svc .n { flex: 1; min-width: 0; }
+.svc .t { display: block; overflow-wrap: anywhere; }
+.svc .sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 3px; }
+.svc .sub .tag { margin: 0; }
+.svc .s { color: var(--muted); font-size: 13px; text-align: right; white-space: nowrap; align-self: flex-start; padding-top: 2px; }
+.tag.new { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.svc .unit-name { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
 /* ---------- Sensoren wie HWMonitor ---------- */
 

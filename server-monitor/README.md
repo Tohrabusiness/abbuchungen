@@ -40,6 +40,8 @@ Nur ausprobieren ohne Installation: `python3 monitor.py` (braucht `psutil`).
 | `token` | Zugriffsschlüssel. Leer = jeder im Netz darf zuschauen. Gesetzt = die App fragt einmal danach. |
 | `live_interval` | Sekunden zwischen zwei Live-Messungen, also wie oft die App neue Werte zeigt (Standard 1) |
 | `interval` | Sekunden zwischen zwei gespeicherten Werten im Verlauf (Standard 5) |
+| `services_auto` | Selbst eingerichtete Dienste (in `/etc/systemd/system` und `~/.config/systemd/user`) automatisch anzeigen (Standard an) |
+| `service_names` | Eigene Namen für Dienste, z. B. `{"tradingbot": "Trading-Bot"}` |
 | `keep_days` | wie viele Tage Verlauf gespeichert werden |
 | `price_per_kwh` | Strompreis in Euro, z. B. `0.32` |
 | `smart_plug` | Messsteckdose für den echten Gesamtverbrauch, siehe unten |
